@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
 import { MarkdownRenderer, artifactRendererRegistry } from '../artifacts/renderer-registry';
 import { renderMarkdownToSafeHtml } from '../artifacts/markdown';
 import { useT } from '../i18n';
@@ -19,6 +19,7 @@ import {
   LiveArtifactRefreshError,
   refreshLiveArtifact,
   updateDeployConfig,
+  writeProjectTextFile,
 } from '../providers/registry';
 import type { ProjectFilePreview } from '../providers/registry';
 import {
@@ -47,15 +48,34 @@ import type {
 } from '../types';
 import { Icon } from './Icon';
 import {
+  buildBoardCommentAttachments,
   liveSnapshotForComment,
   overlayBoundsFromSnapshot,
+  selectionKindLabel,
   targetFromSnapshot,
   type PreviewCommentSnapshot,
 } from '../comments';
-import type { PreviewComment, PreviewCommentTarget } from '../types';
+import type {
+  ChatCommentAttachment,
+  PreviewComment,
+  PreviewCommentMember,
+  PreviewCommentTarget,
+} from '../types';
+import { ManualEditPanel, emptyManualEditDraft, type ManualEditDraft } from './ManualEditPanel';
+import {
+  applyManualEditPatch,
+  readManualEditAttributes,
+  readManualEditFields,
+  readManualEditOuterHtml,
+  readManualEditStyles,
+} from '../edit-mode/source-patches';
+import type { ManualEditBridgeMessage, ManualEditHistoryEntry, ManualEditPatch, ManualEditTarget } from '../edit-mode/types';
 
 type TranslateFn = (key: keyof Dict, vars?: Record<string, string | number>) => string;
 type SlideState = { active: number; count: number };
+type BoardTool = 'inspect' | 'pod';
+type StrokePoint = { x: number; y: number };
+const MAX_BRIDGE_COORDINATE = 1_000_000;
 
 const MAX_CACHED_SLIDE_STATES = 64;
 const htmlPreviewSlideState = new Map<string, SlideState>();
@@ -160,6 +180,8 @@ interface Props {
   previewComments?: PreviewComment[];
   onSavePreviewComment?: (target: PreviewCommentTarget, note: string, attachAfterSave: boolean) => Promise<PreviewComment | null>;
   onRemovePreviewComment?: (commentId: string) => Promise<void>;
+  onSendBoardCommentAttachments?: (attachments: ChatCommentAttachment[]) => Promise<void> | void;
+  onFileSaved?: () => Promise<void> | void;
 }
 
 export function FileViewer({
@@ -172,6 +194,8 @@ export function FileViewer({
   previewComments = [],
   onSavePreviewComment,
   onRemovePreviewComment,
+  onSendBoardCommentAttachments,
+  onFileSaved,
 }: Props) {
   const rendererMatch = artifactRendererRegistry.resolve({
     file,
@@ -190,6 +214,8 @@ export function FileViewer({
         previewComments={previewComments}
         onSavePreviewComment={onSavePreviewComment}
         onRemovePreviewComment={onRemovePreviewComment}
+        onSendBoardCommentAttachments={onSendBoardCommentAttachments}
+        onFileSaved={onFileSaved}
       />
     );
   }
@@ -1160,39 +1186,91 @@ function FileActions({
   );
 }
 
-function CommentPopover({
+function BoardComposerPopover({
   target,
   existing,
   draft,
+  notes,
   onDraft,
+  onAddDraft,
+  onRemoveQueuedNote,
   onClose,
-  onSave,
+  onSaveComment,
+  onSendBatch,
   onRemove,
+  sending,
   t,
 }: {
   target: PreviewCommentSnapshot;
   existing: PreviewComment | null;
   draft: string;
+  notes: string[];
   onDraft: (value: string) => void;
+  onAddDraft: () => void;
+  onRemoveQueuedNote: (index: number) => void;
   onClose: () => void;
-  onSave: (attach: boolean) => void | Promise<void>;
+  onSaveComment: () => void | Promise<void>;
+  onSendBatch: () => void | Promise<void>;
   onRemove: (commentId: string) => void | Promise<void>;
+  sending: boolean;
   t: TranslateFn;
 }) {
+  const pendingCount = notes.length + (draft.trim() ? 1 : 0);
+  const podMembers = target.podMembers ?? [];
+  const titleId = useId();
   return (
-    <div className="comment-popover" data-testid="comment-popover">
+    <div
+      className="comment-popover"
+      data-testid="comment-popover"
+      role="dialog"
+      aria-modal="false"
+      aria-labelledby={titleId}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          onClose();
+        }
+      }}
+    >
       <div className="comment-popover-head">
         <div>
-          <strong>{target.elementId}</strong>
+          <strong id={titleId}>{target.elementId}</strong>
           <span>{target.label}</span>
+          <span>{selectionKindLabel(target.selectionKind, target.memberCount)}</span>
         </div>
         <button type="button" className="ghost" onClick={onClose}>
           {t('common.close')}
         </button>
       </div>
+      {podMembers.length > 0 ? (
+        <div className="board-pod-summary">
+          <strong>{target.memberCount || podMembers.length} captured items</strong>
+          <div className="board-pod-members">
+            {podMembers.slice(0, 6).map((member) => (
+              <span key={member.elementId} className="board-pod-chip">
+                {summarizeMember(member)}
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : null}
+      {notes.length > 0 ? (
+        <div className="board-note-list">
+          {notes.map((note, index) => (
+            <div key={`${target.elementId}-${index}`} className="board-note-item">
+              <span>{note}</span>
+              <button type="button" className="ghost" onClick={() => onRemoveQueuedNote(index)}>
+                Remove
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
       <textarea
         data-testid="comment-popover-input"
         value={draft}
+        autoFocus
+        aria-label={t('chat.comments.placeholder')}
         placeholder={t('chat.comments.placeholder')}
         onChange={(event) => onDraft(event.target.value)}
       />
@@ -1204,16 +1282,41 @@ function CommentPopover({
         ) : <span />}
         <button
           type="button"
+          className="ghost"
+          disabled={!draft.trim()}
+          onClick={onAddDraft}
+        >
+          Add note
+        </button>
+        <button
+          type="button"
+          className="ghost"
+          disabled={target.selectionKind === 'pod' || !draft.trim()}
+          onClick={() => void onSaveComment()}
+        >
+          Save comment
+        </button>
+        <button
+          type="button"
           className="primary"
           data-testid="comment-add-send"
-          disabled={!draft.trim()}
-          onClick={() => void onSave(true)}
+          disabled={pendingCount === 0 || sending}
+          onClick={() => void onSendBatch()}
         >
-          {existing ? t('chat.comments.updateSend') : t('chat.comments.addSend')}
+          {sending ? 'Sending...' : 'Send to chat'}
         </button>
       </div>
     </div>
   );
+}
+
+function summarizeMember(member: PreviewCommentMember): string {
+  const text = String(member.text || '').trim();
+  if (text) {
+    const trimmed = text.length > 24 ? `${text.slice(0, 21)}...` : text;
+    return `${member.label || member.elementId} · ${trimmed}`;
+  }
+  return member.label || member.elementId;
 }
 
 function CommentPreviewOverlays({
@@ -1221,14 +1324,18 @@ function CommentPreviewOverlays({
   liveTargets,
   hoveredTarget,
   activeTarget,
+  boardTool,
   scale,
+  strokePoints,
   onOpenComment,
 }: {
   comments: PreviewComment[];
   liveTargets: Map<string, PreviewCommentSnapshot>;
   hoveredTarget: PreviewCommentSnapshot | null;
   activeTarget: PreviewCommentSnapshot | null;
+  boardTool: BoardTool;
   scale: number;
+  strokePoints: StrokePoint[];
   onOpenComment: (comment: PreviewComment, snapshot: PreviewCommentSnapshot) => void;
 }) {
   const visibleComments = comments
@@ -1277,6 +1384,13 @@ function CommentPreviewOverlays({
           selected={Boolean(activeTarget)}
         />
       ) : null}
+      {boardTool === 'pod' && strokePoints.length > 1 ? (
+        <svg className="board-pod-stroke">
+          <polyline
+            points={strokePoints.map((point) => `${point.x * scale},${point.y * scale}`).join(' ')}
+          />
+        </svg>
+      ) : null}
     </div>
   );
 }
@@ -1290,6 +1404,50 @@ function CommentTargetOverlay({
   scale: number;
   selected: boolean;
 }) {
+  const displayMembers = podDisplayMembers(snapshot);
+  if (displayMembers.length > 0) {
+    const overlayWeights = podOverlayWeights(displayMembers);
+    return (
+      <>
+        {displayMembers.map((member, index) => {
+          const bounds = overlayBoundsFromSnapshot(member, scale);
+          const width = Math.round(member.position.width);
+          const height = Math.round(member.position.height);
+          const overlayWeight = overlayWeights[index] ?? {
+            backgroundOpacity: 0.24,
+            outlineOpacity: 0.72,
+            ringOpacity: 0.18,
+          };
+          const overlayStyle: CSSProperties & Record<string, string | number> = {
+            left: bounds.left,
+            top: bounds.top,
+            width: bounds.width,
+            height: bounds.height,
+            '--comment-overlay-bg': `rgba(22, 119, 255, ${overlayWeight.backgroundOpacity})`,
+            '--comment-overlay-ring': `rgba(22, 119, 255, ${overlayWeight.ringOpacity})`,
+            '--comment-overlay-border': `rgba(22, 119, 255, ${overlayWeight.outlineOpacity})`,
+          };
+          return (
+            <div
+              key={`${member.elementId}-${index}`}
+              className={`comment-target-overlay comment-target-overlay--member${selected ? ' selected' : ''}`}
+              style={overlayStyle}
+              data-testid="comment-target-overlay"
+            >
+              {index === 0 ? (
+                <div className="comment-target-tooltip">
+                  <strong>{snapshot.elementId}</strong>
+                  <span>{selectionKindLabel(snapshot.selectionKind, snapshot.memberCount)}</span>
+                  <span>{displayMembers.length} visible</span>
+                  <span>{width} × {height}</span>
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+      </>
+    );
+  }
   const bounds = overlayBoundsFromSnapshot(snapshot, scale);
   const width = Math.round(snapshot.position.width);
   const height = Math.round(snapshot.position.height);
@@ -1307,10 +1465,280 @@ function CommentTargetOverlay({
       <div className="comment-target-tooltip">
         <strong>{snapshot.elementId}</strong>
         <span>{snapshot.label}</span>
+        <span>{selectionKindLabel(snapshot.selectionKind, snapshot.memberCount)}</span>
         <span>{width} × {height}</span>
       </div>
     </div>
   );
+}
+
+function podDisplayMembers(snapshot: PreviewCommentSnapshot): PreviewCommentSnapshot[] {
+  if (snapshot.selectionKind !== 'pod' || !Array.isArray(snapshot.podMembers)) return [];
+  const memberSnapshots = snapshot.podMembers.map((member) => ({
+    filePath: snapshot.filePath,
+    elementId: member.elementId,
+    selector: member.selector,
+    label: member.label,
+    text: member.text,
+    position: member.position,
+    htmlHint: member.htmlHint,
+    selectionKind: 'element' as const,
+  }));
+  const refined = pruneContainerSelections(memberSnapshots);
+  return refined.length > 0 ? refined : memberSnapshots;
+}
+
+function podOverlayWeights(
+  members: PreviewCommentSnapshot[],
+): Array<{ backgroundOpacity: number; outlineOpacity: number; ringOpacity: number }> {
+  const areas = members.map((member) =>
+    Math.max(1, member.position.width * member.position.height),
+  );
+  const maxArea = Math.max(...areas);
+  const minArea = Math.min(...areas);
+  return areas.map((area) => {
+    const normalized =
+      maxArea === minArea ? 1 : 1 - (area - minArea) / (maxArea - minArea);
+    const emphasis = Math.pow(normalized, 0.9);
+    return {
+      backgroundOpacity: roundOverlayOpacity(0.1 + emphasis * 0.6),
+      outlineOpacity: roundOverlayOpacity(0.34 + emphasis * 0.36),
+      ringOpacity: roundOverlayOpacity(0.08 + emphasis * 0.18),
+    };
+  });
+}
+
+function roundOverlayOpacity(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function buildPodSnapshot(input: {
+  filePath: string;
+  strokePoints: StrokePoint[];
+  liveTargets: Map<string, PreviewCommentSnapshot>;
+}): PreviewCommentSnapshot | null {
+  if (input.strokePoints.length < 2) return null;
+  const closedLoop = isClosedLoop(input.strokePoints);
+  const intersected = Array.from(input.liveTargets.values()).filter((snapshot) =>
+    selectionHitsSnapshot({
+      points: input.strokePoints,
+      snapshot,
+      closedLoop,
+    }),
+  );
+  const refined = pruneContainerSelections(intersected);
+  const selected = refined.length > 0 ? refined : intersected;
+  if (selected.length === 0) return null;
+  const bounds = selected.reduce(
+    (acc, snapshot) => {
+      const rect = snapshot.position;
+      return {
+        left: Math.min(acc.left, rect.x),
+        top: Math.min(acc.top, rect.y),
+        right: Math.max(acc.right, rect.x + rect.width),
+        bottom: Math.max(acc.bottom, rect.y + rect.height),
+      };
+    },
+    {
+      left: Number.POSITIVE_INFINITY,
+      top: Number.POSITIVE_INFINITY,
+      right: Number.NEGATIVE_INFINITY,
+      bottom: Number.NEGATIVE_INFINITY,
+    },
+  );
+  const podMembers: PreviewCommentMember[] = selected.map((snapshot) => ({
+    elementId: snapshot.elementId,
+    selector: snapshot.selector,
+    label: snapshot.label,
+    text: snapshot.text,
+    position: snapshot.position,
+    htmlHint: snapshot.htmlHint,
+  }));
+  const summary = selected
+    .slice(0, 3)
+    .map((snapshot) => summarizeSnapshot(snapshot))
+    .join(' · ');
+  const htmlHint = selected
+    .slice(0, 4)
+    .map((snapshot) => snapshot.htmlHint)
+    .filter(Boolean)
+    .join(' ');
+  const combinedSelector = selected
+    .slice(0, 8)
+    .map((snapshot) => snapshot.selector)
+    .filter(Boolean)
+    .join(', ');
+  return {
+    filePath: input.filePath,
+    elementId: `pod-${Date.now()}`,
+    selector: combinedSelector || 'body *',
+    label: summary || `Pod of ${intersected.length} items`,
+    text: intersected
+      .slice(0, 4)
+      .map((snapshot) => snapshot.text)
+      .filter(Boolean)
+      .join(' · '),
+    position: {
+      x: Math.round(bounds.left),
+      y: Math.round(bounds.top),
+      width: Math.max(1, Math.round(bounds.right - bounds.left)),
+      height: Math.max(1, Math.round(bounds.bottom - bounds.top)),
+    },
+    htmlHint: htmlHint.slice(0, 180),
+    selectionKind: 'pod',
+    memberCount: selected.length,
+    podMembers,
+  };
+}
+
+function pruneContainerSelections(
+  snapshots: PreviewCommentSnapshot[],
+): PreviewCommentSnapshot[] {
+  if (snapshots.length < 2) return snapshots;
+  return snapshots.filter((candidate) => {
+    const candidateArea = Math.max(1, candidate.position.width * candidate.position.height);
+    const contained = snapshots.filter(
+      (other) =>
+        other.elementId !== candidate.elementId &&
+        rectContains(candidate.position, other.position),
+    );
+    if (contained.length === 0) return true;
+    const union = contained.reduce(
+      (acc, other) => ({
+        left: Math.min(acc.left, other.position.x),
+        top: Math.min(acc.top, other.position.y),
+        right: Math.max(acc.right, other.position.x + other.position.width),
+        bottom: Math.max(acc.bottom, other.position.y + other.position.height),
+      }),
+      {
+        left: Number.POSITIVE_INFINITY,
+        top: Number.POSITIVE_INFINITY,
+        right: Number.NEGATIVE_INFINITY,
+        bottom: Number.NEGATIVE_INFINITY,
+      },
+    );
+    const unionArea = Math.max(1, (union.right - union.left) * (union.bottom - union.top));
+    return !(contained.length >= 2 && candidateArea > unionArea * 2.4);
+  });
+}
+
+function summarizeSnapshot(snapshot: PreviewCommentSnapshot): string {
+  const text = snapshot.text.trim();
+  if (text) {
+    const trimmed = text.length > 28 ? `${text.slice(0, 25)}...` : text;
+    return `${snapshot.label || snapshot.elementId} · ${trimmed}`;
+  }
+  return snapshot.label || snapshot.elementId;
+}
+
+function selectionHitsSnapshot(input: {
+  points: StrokePoint[];
+  snapshot: PreviewCommentSnapshot;
+  closedLoop: boolean;
+}): boolean {
+  const bounds = {
+    left: input.snapshot.position.x,
+    top: input.snapshot.position.y,
+    width: input.snapshot.position.width,
+    height: input.snapshot.position.height,
+  };
+  if (pathIntersectsRect(input.points, bounds)) return true;
+  if (!input.closedLoop) return false;
+  const center = {
+    x: bounds.left + bounds.width / 2,
+    y: bounds.top + bounds.height / 2,
+  };
+  if (pointInPolygon(center, input.points)) return true;
+  const corners = [
+    { x: bounds.left, y: bounds.top },
+    { x: bounds.left + bounds.width, y: bounds.top },
+    { x: bounds.left + bounds.width, y: bounds.top + bounds.height },
+    { x: bounds.left, y: bounds.top + bounds.height },
+  ];
+  return corners.some((corner) => pointInPolygon(corner, input.points));
+}
+
+function isClosedLoop(points: StrokePoint[]): boolean {
+  if (points.length < 4) return false;
+  const first = points[0]!;
+  const last = points[points.length - 1]!;
+  return Math.hypot(first.x - last.x, first.y - last.y) <= 28;
+}
+
+function rectContains(
+  outer: { x: number; y: number; width: number; height: number },
+  inner: { x: number; y: number; width: number; height: number },
+): boolean {
+  return (
+    outer.x <= inner.x &&
+    outer.y <= inner.y &&
+    outer.x + outer.width >= inner.x + inner.width &&
+    outer.y + outer.height >= inner.y + inner.height
+  );
+}
+
+function pathIntersectsRect(
+  points: StrokePoint[],
+  rect: { left: number; top: number; width: number; height: number },
+): boolean {
+  if (points.length === 0) return false;
+  const x1 = rect.left;
+  const y1 = rect.top;
+  const x2 = rect.left + rect.width;
+  const y2 = rect.top + rect.height;
+  for (let index = 0; index < points.length; index += 1) {
+    const point = points[index]!;
+    if (point.x >= x1 && point.x <= x2 && point.y >= y1 && point.y <= y2) {
+      return true;
+    }
+    const next = points[index + 1];
+    if (!next) continue;
+    if (
+      lineIntersectsLine(point, next, { x: x1, y: y1 }, { x: x2, y: y1 }) ||
+      lineIntersectsLine(point, next, { x: x2, y: y1 }, { x: x2, y: y2 }) ||
+      lineIntersectsLine(point, next, { x: x2, y: y2 }, { x: x1, y: y2 }) ||
+      lineIntersectsLine(point, next, { x: x1, y: y2 }, { x: x1, y: y1 })
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function pointInPolygon(point: StrokePoint, polygon: StrokePoint[]): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const pi = polygon[i]!;
+    const pj = polygon[j]!;
+    const intersects =
+      pi.y > point.y !== pj.y > point.y &&
+      point.x <
+        ((pj.x - pi.x) * (point.y - pi.y)) / ((pj.y - pi.y) || Number.EPSILON) + pi.x;
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+
+function lineIntersectsLine(a1: StrokePoint, a2: StrokePoint, b1: StrokePoint, b2: StrokePoint): boolean {
+  const denominator =
+    (a2.x - a1.x) * (b2.y - b1.y) - (a2.y - a1.y) * (b2.x - b1.x);
+  if (denominator === 0) return false;
+  const ua =
+    ((b2.x - b1.x) * (a1.y - b1.y) - (b2.y - b1.y) * (a1.x - b1.x)) / denominator;
+  const ub =
+    ((a2.x - a1.x) * (a1.y - b1.y) - (a2.y - a1.y) * (a1.x - b1.x)) / denominator;
+  return ua >= 0 && ua <= 1 && ub >= 0 && ub <= 1;
+}
+
+function finiteBridgeInteger(value: unknown): number | undefined {
+  if (!Number.isFinite(value)) return undefined;
+  return clampBridgeCoordinate(value);
+}
+
+function clampBridgeCoordinate(value: unknown): number {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return 0;
+  return Math.max(-MAX_BRIDGE_COORDINATE, Math.min(MAX_BRIDGE_COORDINATE, Math.round(numeric)));
 }
 
 function ReactComponentViewer({
@@ -1594,6 +2022,8 @@ function HtmlViewer({
   previewComments = [],
   onSavePreviewComment,
   onRemovePreviewComment,
+  onSendBoardCommentAttachments,
+  onFileSaved,
 }: {
   projectId: string;
   file: ProjectFile;
@@ -1604,6 +2034,8 @@ function HtmlViewer({
   previewComments?: PreviewComment[];
   onSavePreviewComment?: (target: PreviewCommentTarget, note: string, attachAfterSave: boolean) => Promise<PreviewComment | null>;
   onRemovePreviewComment?: (commentId: string) => Promise<void>;
+  onSendBoardCommentAttachments?: (attachments: ChatCommentAttachment[]) => Promise<void> | void;
+  onFileSaved?: () => Promise<void> | void;
 }) {
   const t = useT();
   const [mode, setMode] = useState<'preview' | 'source'>('preview');
@@ -1630,7 +2062,17 @@ function HtmlViewer({
   const [teamSlug, setTeamSlug] = useState('');
   const [inTabPresent, setInTabPresent] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
-  const [commentMode, setCommentMode] = useState(false);
+  const [boardMode, setBoardMode] = useState(false);
+  const [boardTool, setBoardTool] = useState<BoardTool>('inspect');
+  const [manualEditMode, setManualEditMode] = useState(false);
+  const [manualEditTargets, setManualEditTargets] = useState<ManualEditTarget[]>([]);
+  const [selectedManualEditTarget, setSelectedManualEditTarget] = useState<ManualEditTarget | null>(null);
+  const [manualEditDraft, setManualEditDraft] = useState<ManualEditDraft>(() => emptyManualEditDraft());
+  const [manualEditHistory, setManualEditHistory] = useState<ManualEditHistoryEntry[]>([]);
+  const [manualEditUndone, setManualEditUndone] = useState<ManualEditHistoryEntry[]>([]);
+  const [manualEditError, setManualEditError] = useState<string | null>(null);
+  const [manualEditSaving, setManualEditSaving] = useState(false);
+  const manualEditSavingRef = useRef(false);
   // Opt back into the legacy inline-asset srcDoc path via `?forceInline=1`
   // on the host page. Lets users escape-hatch around the URL-load default
   // for non-deck HTML that depends on the in-iframe localStorage shim.
@@ -1641,8 +2083,13 @@ function HtmlViewer({
   const [activeCommentTarget, setActiveCommentTarget] = useState<PreviewCommentSnapshot | null>(null);
   const [hoveredCommentTarget, setHoveredCommentTarget] = useState<PreviewCommentSnapshot | null>(null);
   const [liveCommentTargets, setLiveCommentTargets] = useState<Map<string, PreviewCommentSnapshot>>(() => new Map());
+  const liveCommentTargetsRef = useRef(liveCommentTargets);
   const [commentDraft, setCommentDraft] = useState('');
+  const [queuedBoardNotes, setQueuedBoardNotes] = useState<string[]>([]);
+  const [sendingBoardBatch, setSendingBoardBatch] = useState(false);
+  const [strokePoints, setStrokePoints] = useState<StrokePoint[]>([]);
   const previewStateKey = `${projectId}:${file.name}`;
+  const previewScale = zoom / 100;
   // Slide deck nav state: the iframe posts the active index + total count
   // back to the host every time a slide settles. Host renders prev/next
   // controls in the toolbar and reflects the count beside them.
@@ -1652,6 +2099,10 @@ function HtmlViewer({
   const previewBodyRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const shareRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    liveCommentTargetsRef.current = liveCommentTargets;
+  }, [liveCommentTargets]);
 
   useEffect(() => {
     if (liveHtml !== undefined) {
@@ -1703,7 +2154,7 @@ function HtmlViewer({
   const useUrlLoadPreview = shouldUrlLoadHtmlPreview({
     mode,
     isDeck: effectiveDeck,
-    commentMode,
+    commentMode: boardMode || manualEditMode,
     forceInline,
   });
   const previewSrcUrl = useMemo(
@@ -1729,9 +2180,10 @@ function HtmlViewer({
       deck: effectiveDeck,
       baseHref: projectRawUrl(projectId, baseDirFor(file.name)),
       initialSlideIndex: htmlPreviewSlideState.get(previewStateKey)?.active ?? 0,
-      commentBridge: commentMode,
+      commentBridge: boardMode && !manualEditMode,
+      editBridge: manualEditMode,
     }) : ''),
-    [previewSource, effectiveDeck, projectId, file.name, previewStateKey, commentMode],
+    [previewSource, effectiveDeck, projectId, file.name, previewStateKey, boardMode, manualEditMode],
   );
 
   useEffect(() => {
@@ -1758,21 +2210,51 @@ function HtmlViewer({
   useEffect(() => {
     const win = iframeRef.current?.contentWindow;
     if (!win) return;
-    win.postMessage({ type: 'od:comment-mode', enabled: commentMode }, '*');
-  }, [commentMode, srcDoc]);
+    win.postMessage({ type: 'od:comment-mode', enabled: boardMode, mode: boardTool }, '*');
+  }, [boardMode, boardTool, srcDoc]);
+
+  useEffect(() => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    win.postMessage({ type: 'od-edit-mode', enabled: manualEditMode }, '*');
+  }, [manualEditMode, srcDoc]);
+
+  function syncBridgeModes() {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    win.postMessage({ type: 'od:comment-mode', enabled: boardMode, mode: boardTool }, '*');
+    win.postMessage({ type: 'od-edit-mode', enabled: manualEditMode }, '*');
+  }
 
   useEffect(() => {
     setActiveCommentTarget(null);
     setHoveredCommentTarget(null);
     setLiveCommentTargets(new Map());
     setCommentDraft('');
+    setQueuedBoardNotes([]);
+    setStrokePoints([]);
+    setManualEditTargets([]);
+    setSelectedManualEditTarget(null);
+    setManualEditDraft(emptyManualEditDraft());
+    setManualEditHistory([]);
+    setManualEditUndone([]);
+    setManualEditError(null);
   }, [file.name]);
 
   useEffect(() => {
-    if (!commentMode) {
-      setActiveCommentTarget(null);
-      setHoveredCommentTarget(null);
-      setLiveCommentTargets(new Map());
+    if (source == null) return;
+    setManualEditDraft((current) => (
+      current.fullSource === source ? current : { ...current, fullSource: source }
+    ));
+  }, [source]);
+
+  useEffect(() => {
+    if (!boardMode) {
+      setActiveCommentTarget((current) => (current ? null : current));
+      setHoveredCommentTarget((current) => (current ? null : current));
+      setLiveCommentTargets((current) => (current.size > 0 ? new Map() : current));
+      setQueuedBoardNotes((current) => (current.length > 0 ? [] : current));
+      setStrokePoints((current) => (current.length > 0 ? [] : current));
       return;
     }
     const snapshotFromData = (data: Partial<PreviewCommentSnapshot>): PreviewCommentSnapshot => ({
@@ -1782,18 +2264,22 @@ function HtmlViewer({
       label: String(data.label || ''),
       text: String(data.text || ''),
       position: {
-        x: Number(data.position?.x) || 0,
-        y: Number(data.position?.y) || 0,
-        width: Number(data.position?.width) || 0,
-        height: Number(data.position?.height) || 0,
+        x: clampBridgeCoordinate(data.position?.x),
+        y: clampBridgeCoordinate(data.position?.y),
+        width: clampBridgeCoordinate(data.position?.width),
+        height: clampBridgeCoordinate(data.position?.height),
       },
       htmlHint: String(data.htmlHint || ''),
+      selectionKind: data.selectionKind === 'pod' ? 'pod' : 'element',
+      memberCount: finiteBridgeInteger(data.memberCount),
+      podMembers: Array.isArray(data.podMembers) ? data.podMembers : undefined,
     });
     function onMessage(ev: MessageEvent) {
       if (ev.source !== iframeRef.current?.contentWindow) return;
       const data = ev.data as (Partial<PreviewCommentSnapshot> & {
         type?: string;
         targets?: Array<Partial<PreviewCommentSnapshot>>;
+        points?: StrokePoint[];
       }) | null;
       if (!data?.type) return;
       if (data.type === 'od:comment-targets' && Array.isArray(data.targets)) {
@@ -1804,10 +2290,18 @@ function HtmlViewer({
         });
         setLiveCommentTargets(next);
         setActiveCommentTarget((current) => (
-          current ? next.get(current.elementId) ?? null : null
+          current
+            ? current.selectionKind === 'pod'
+              ? current
+              : next.get(current.elementId) ?? null
+            : null
         ));
         setHoveredCommentTarget((current) => (
-          current ? next.get(current.elementId) ?? null : null
+          current
+            ? current.selectionKind === 'pod'
+              ? current
+              : next.get(current.elementId) ?? null
+            : null
         ));
         return;
       }
@@ -1830,11 +2324,209 @@ function HtmlViewer({
         setHoveredCommentTarget(snapshot);
         setLiveCommentTargets((current) => new Map(current).set(snapshot.elementId, snapshot));
         setCommentDraft(existing?.note ?? '');
+        setQueuedBoardNotes([]);
+        return;
+      }
+      if (data.type === 'od:pod-clear') {
+        setStrokePoints([]);
+        return;
+      }
+      if (data.type === 'od:pod-stroke' && Array.isArray(data.points)) {
+        setStrokePoints(
+          data.points.map((point) => ({
+            x: clampBridgeCoordinate(point.x),
+            y: clampBridgeCoordinate(point.y),
+          })),
+        );
+        return;
+      }
+      if (data.type === 'od:pod-select' && Array.isArray(data.points)) {
+        const points = data.points.map((point) => ({
+          x: clampBridgeCoordinate(point.x),
+          y: clampBridgeCoordinate(point.y),
+        }));
+        setStrokePoints(points);
+        const nextTarget = buildPodSnapshot({
+          filePath: file.name,
+          strokePoints: points,
+          liveTargets: liveCommentTargetsRef.current,
+        });
+        if (!nextTarget) {
+          setStrokePoints([]);
+          return;
+        }
+        setActiveCommentTarget(nextTarget);
+        setHoveredCommentTarget(nextTarget);
+        setQueuedBoardNotes([]);
+        setCommentDraft('');
+        setStrokePoints([]);
       }
     }
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [commentMode, file.name, previewComments]);
+  }, [boardMode, file.name, previewComments]);
+
+  useEffect(() => {
+    if (!manualEditMode) {
+      setManualEditTargets([]);
+      setSelectedManualEditTarget(null);
+      setManualEditError(null);
+      return;
+    }
+    function onMessage(ev: MessageEvent) {
+      if (ev.source !== iframeRef.current?.contentWindow) return;
+      const data = ev.data as ManualEditBridgeMessage | null;
+      if (!data?.type) return;
+      if (data.type === 'od-edit-targets' && Array.isArray(data.targets)) {
+        setManualEditTargets(data.targets);
+        setSelectedManualEditTarget((current) =>
+          current ? data.targets.find((target) => target.id === current.id) ?? null : current,
+        );
+        return;
+      }
+      if (data.type === 'od-edit-select') {
+        selectManualEditTarget(data.target);
+      }
+    }
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [manualEditMode, source]);
+
+  function selectManualEditTarget(target: ManualEditTarget) {
+    const base = source ?? '';
+    const fields = readManualEditFields(base, target.id);
+    setSelectedManualEditTarget(target);
+    setManualEditDraft({
+      text: fields.text ?? target.fields.text ?? target.text,
+      href: fields.href ?? target.fields.href ?? '',
+      src: fields.src ?? target.fields.src ?? '',
+      alt: fields.alt ?? target.fields.alt ?? '',
+      styles: readManualEditStyles(base, target.id),
+      attributesText: JSON.stringify(readManualEditAttributes(base, target.id), null, 2),
+      outerHtml: readManualEditOuterHtml(base, target.id) || target.outerHtml,
+      fullSource: base,
+    });
+    setManualEditError(null);
+  }
+
+  async function applyManualEdit(patch: ManualEditPatch, label: string) {
+    if (manualEditSavingRef.current) return;
+    if (source == null) return;
+    manualEditSavingRef.current = true;
+    setManualEditSaving(true);
+    setManualEditError(null);
+    try {
+      const baseSource = source;
+      const result = applyManualEditPatch(baseSource, patch);
+      if (!result.ok) {
+        setManualEditError(result.error ?? 'Could not apply edit.');
+        return;
+      }
+      if (!(await confirmManualEditHistorySource(
+        baseSource,
+        'The file changed outside manual edit mode. Refreshing before applying manual edits.',
+      ))) return;
+      const saved = await writeProjectTextFile(projectId, file.name, result.source, {
+        artifactManifest: file.artifactManifest,
+      });
+      if (!saved) {
+        setManualEditError('Could not save the edited file.');
+        return;
+      }
+      const entry: ManualEditHistoryEntry = {
+        id: `${Date.now()}-${manualEditHistory.length}`,
+        label,
+        patch,
+        beforeSource: baseSource,
+        afterSource: result.source,
+        createdAt: Date.now(),
+      };
+      setSource(result.source);
+      setInlinedSource(null);
+      setManualEditHistory((current) => [entry, ...current]);
+      setManualEditUndone([]);
+      setManualEditDraft((current) => ({ ...current, fullSource: result.source }));
+      await onFileSaved?.();
+    } finally {
+      manualEditSavingRef.current = false;
+      setManualEditSaving(false);
+    }
+  }
+
+  async function confirmManualEditHistorySource(expectedSource: string, message: string): Promise<boolean> {
+    const persisted = await fetchProjectFileText(projectId, file.name, {
+      cache: 'no-store',
+      cacheBustKey: Date.now(),
+    });
+    if (persisted == null || persisted === expectedSource) return true;
+    setSource(persisted);
+    setInlinedSource(null);
+    setManualEditHistory([]);
+    setManualEditUndone([]);
+    setManualEditDraft((current) => ({ ...current, fullSource: persisted }));
+    setManualEditError(message);
+    return false;
+  }
+
+  async function undoManualEdit() {
+    if (manualEditSavingRef.current) return;
+    const [latest, ...rest] = manualEditHistory;
+    if (!latest) return;
+    manualEditSavingRef.current = true;
+    setManualEditSaving(true);
+    try {
+      if (!(await confirmManualEditHistorySource(
+        latest.afterSource,
+        'The file changed outside manual edit mode. History was cleared to avoid overwriting newer content.',
+      ))) return;
+      const saved = await writeProjectTextFile(projectId, file.name, latest.beforeSource, {
+        artifactManifest: file.artifactManifest,
+      });
+      if (!saved) {
+        setManualEditError('Could not save the undo result.');
+        return;
+      }
+      setSource(latest.beforeSource);
+      setInlinedSource(null);
+      setManualEditHistory(rest);
+      setManualEditUndone((current) => [latest, ...current]);
+      setManualEditDraft((current) => ({ ...current, fullSource: latest.beforeSource }));
+      await onFileSaved?.();
+    } finally {
+      manualEditSavingRef.current = false;
+      setManualEditSaving(false);
+    }
+  }
+
+  async function redoManualEdit() {
+    if (manualEditSavingRef.current) return;
+    const [latest, ...rest] = manualEditUndone;
+    if (!latest) return;
+    manualEditSavingRef.current = true;
+    setManualEditSaving(true);
+    try {
+      if (!(await confirmManualEditHistorySource(
+        latest.beforeSource,
+        'The file changed outside manual edit mode. History was cleared to avoid overwriting newer content.',
+      ))) return;
+      const saved = await writeProjectTextFile(projectId, file.name, latest.afterSource, {
+        artifactManifest: file.artifactManifest,
+      });
+      if (!saved) {
+        setManualEditError('Could not save the redo result.');
+        return;
+      }
+      setSource(latest.afterSource);
+      setInlinedSource(null);
+      setManualEditUndone(rest);
+      setManualEditHistory((current) => [latest, ...current]);
+      setManualEditDraft((current) => ({ ...current, fullSource: latest.afterSource }));
+      await onFileSaved?.();
+    } finally {
+      manualEditSavingRef.current = false;
+      setManualEditSaving(false);
+    }
+  }
 
   function postSlide(action: 'next' | 'prev' | 'first' | 'last') {
     const win = iframeRef.current?.contentWindow;
@@ -2096,11 +2788,65 @@ function HtmlViewer({
     setZoom((z) => Math.max(25, Math.min(200, z + delta)));
   }
 
+  function clearBoardComposer() {
+    setActiveCommentTarget(null);
+    setHoveredCommentTarget(null);
+    setCommentDraft('');
+    setQueuedBoardNotes([]);
+    setStrokePoints([]);
+  }
+
+  function activateBoard(nextTool?: BoardTool) {
+    setMode('preview');
+    setBoardMode(true);
+    if (nextTool) {
+      setBoardTool(nextTool);
+    }
+  }
+
+  function queueCurrentDraft() {
+    const note = commentDraft.trim();
+    if (!note) return;
+    setQueuedBoardNotes((current) => [...current, note]);
+    setCommentDraft('');
+  }
+
+  async function sendBoardBatch() {
+    if (!activeCommentTarget || !onSendBoardCommentAttachments) return;
+    const nextNotes = [...queuedBoardNotes];
+    if (commentDraft.trim()) nextNotes.push(commentDraft.trim());
+    if (nextNotes.length === 0) return;
+    setSendingBoardBatch(true);
+    try {
+      await onSendBoardCommentAttachments(
+        buildBoardCommentAttachments({
+          target: targetFromSnapshot(activeCommentTarget),
+          notes: nextNotes,
+        }),
+      );
+      clearBoardComposer();
+    } finally {
+      setSendingBoardBatch(false);
+    }
+  }
+
+  async function savePersistentComment() {
+    if (!activeCommentTarget || !commentDraft.trim() || !onSavePreviewComment) return;
+    const saved = await onSavePreviewComment(
+      targetFromSnapshot(activeCommentTarget),
+      commentDraft.trim(),
+      false,
+    );
+    if (saved) {
+      setCommentDraft('');
+    }
+  }
+
   const showPresent = effectiveDeck && source !== null;
   const canShare = source !== null;
   const exportTitle = file.name.replace(/\.html?$/i, '') || file.name;
   const canPptx = canShare && Boolean(onExportAsPptx) && !streaming;
-  const previewScale = zoom / 100;
+  const boardAvailable = source !== null;
   const activeDeployment = deployResult || deployment;
   const activeDeployedUrl = activeDeployment?.url?.trim() || '';
   const activeDeploymentReady = activeDeployment?.status === 'ready';
@@ -2162,12 +2908,19 @@ function HtmlViewer({
           ) : null}
           <button
             type="button"
-            className="viewer-toggle"
-            disabled
-            data-coming-soon="true"
+            className={`viewer-toggle${boardMode ? ' active' : ''}`}
             title={t('fileViewer.tweaks')}
-            aria-pressed={false}
-            onClick={(e) => e.preventDefault()}
+            aria-pressed={boardMode}
+            disabled={!boardAvailable}
+            onClick={() => {
+              if (boardMode) {
+                setBoardMode(false);
+                clearBoardComposer();
+                return;
+              }
+              setManualEditMode(false);
+              activateBoard(boardTool);
+            }}
           >
             <Icon name="tweaks" size={13} />
             <span>{t('fileViewer.tweaks')}</span>
@@ -2190,35 +2943,52 @@ function HtmlViewer({
             </button>
           </div>
           <span className="viewer-divider" aria-hidden />
+          {boardMode ? (
+            <>
+              <button
+                className={`viewer-action${boardTool === 'inspect' ? ' active' : ''}`}
+                type="button"
+                data-testid="comment-mode-toggle"
+                disabled={!boardAvailable}
+                title="Pick one element"
+                aria-label="Picker"
+                aria-pressed={boardTool === 'inspect'}
+                onClick={() => activateBoard('inspect')}
+              >
+                <Icon name="edit" size={13} />
+                <span>Picker</span>
+              </button>
+              <button
+                className={`viewer-action${boardTool === 'pod' ? ' active' : ''}`}
+                type="button"
+                disabled={!boardAvailable}
+                title="Draw a pod selection"
+                aria-label="Pods"
+                aria-pressed={boardTool === 'pod'}
+                onClick={() => activateBoard('pod')}
+              >
+                <Icon name="draw" size={13} />
+                <span>Pods</span>
+              </button>
+            </>
+          ) : null}
           <button
-            className={`viewer-action${commentMode ? ' active' : ''}`}
+            className={`viewer-action${manualEditMode ? ' active' : ''}`}
             type="button"
-            data-testid="comment-mode-toggle"
-            title={t('fileViewer.comment')}
-            onClick={() => setCommentMode((v) => !v)}
-          >
-            <Icon name="comment" size={13} />
-            <span>{t('fileViewer.comment')}</span>
-          </button>
-          <button
-            className="viewer-action"
-            type="button"
-            disabled
-            data-coming-soon="true"
+            data-testid="manual-edit-mode-toggle"
             title={t('fileViewer.edit')}
+            aria-pressed={manualEditMode}
+            onClick={() => {
+              if (!manualEditMode) {
+                setBoardMode(false);
+                clearBoardComposer();
+                setMode('preview');
+              }
+              setManualEditMode((value) => !value);
+            }}
           >
             <Icon name="edit" size={13} />
             <span>{t('fileViewer.edit')}</span>
-          </button>
-          <button
-            className="viewer-action"
-            type="button"
-            disabled
-            data-coming-soon="true"
-            title={t('fileViewer.draw')}
-          >
-            <Icon name="draw" size={13} />
-            <span>{t('fileViewer.draw')}</span>
           </button>
           <span className="viewer-divider" aria-hidden />
           <button
@@ -2436,8 +3206,35 @@ function HtmlViewer({
         {source === null ? (
           <div className="viewer-empty">{t('fileViewer.loading')}</div>
         ) : mode === 'preview' ? (
-          <div className="comment-preview-layer">
-            <div className="comment-frame-clip">
+          <div className={manualEditMode ? 'manual-edit-workspace' : 'comment-preview-layer'}>
+            {manualEditMode ? (
+              <ManualEditPanel
+                targets={manualEditTargets}
+                selectedTarget={selectedManualEditTarget}
+                draft={manualEditDraft}
+                history={manualEditHistory}
+                error={manualEditError}
+                canUndo={manualEditHistory.length > 0}
+                canRedo={manualEditUndone.length > 0}
+                busy={manualEditSaving}
+                onSelectTarget={selectManualEditTarget}
+                onDraftChange={setManualEditDraft}
+                onApplyPatch={(patch, label) => {
+                  void applyManualEdit(patch, label);
+                }}
+                onError={setManualEditError}
+                onCancelDraft={() => {
+                  if (selectedManualEditTarget) selectManualEditTarget(selectedManualEditTarget);
+                }}
+                onUndo={() => {
+                  void undoManualEdit();
+                }}
+                onRedo={() => {
+                  void redoManualEdit();
+                }}
+              />
+            ) : null}
+            <div className={manualEditMode ? 'manual-edit-canvas' : 'comment-frame-clip'}>
               <div
                 style={{
                   width: `${100 / previewScale}%`,
@@ -2454,6 +3251,7 @@ function HtmlViewer({
                     title={file.name}
                     sandbox="allow-scripts"
                     src={previewSrcUrl}
+                    onLoad={syncBridgeModes}
                   />
                 ) : (
                   <iframe
@@ -2463,41 +3261,48 @@ function HtmlViewer({
                     title={file.name}
                     sandbox="allow-scripts"
                     srcDoc={srcDoc}
+                    onLoad={syncBridgeModes}
                   />
                 )}
               </div>
             </div>
-            {commentMode ? (
+            {boardMode ? (
               <CommentPreviewOverlays
                 comments={previewComments}
                 liveTargets={liveCommentTargets}
                 hoveredTarget={hoveredCommentTarget}
                 activeTarget={activeCommentTarget}
+                boardTool={boardTool}
                 scale={previewScale}
+                strokePoints={strokePoints}
                 onOpenComment={(comment, snapshot) => {
                   setActiveCommentTarget(snapshot);
                   setHoveredCommentTarget(snapshot);
                   setCommentDraft(comment.note);
+                  setQueuedBoardNotes([]);
                 }}
               />
             ) : null}
-            {commentMode && activeCommentTarget ? (
-              <CommentPopover
+            {boardMode && activeCommentTarget ? (
+              <BoardComposerPopover
                 target={activeCommentTarget}
                 existing={previewComments.find((comment) => comment.elementId === activeCommentTarget.elementId) ?? null}
                 draft={commentDraft}
+                notes={queuedBoardNotes}
                 onDraft={setCommentDraft}
-                onClose={() => setActiveCommentTarget(null)}
-                onSave={async (attach) => {
-                  if (!commentDraft.trim() || !onSavePreviewComment) return;
-                  const saved = await onSavePreviewComment(targetFromSnapshot(activeCommentTarget), commentDraft.trim(), attach);
-                  if (saved) setActiveCommentTarget(null);
-                }}
+                onAddDraft={queueCurrentDraft}
+                onRemoveQueuedNote={(index) =>
+                  setQueuedBoardNotes((current) => current.filter((_, currentIndex) => currentIndex !== index))
+                }
+                onClose={clearBoardComposer}
+                onSaveComment={savePersistentComment}
+                onSendBatch={sendBoardBatch}
                 onRemove={async (commentId) => {
                   if (!onRemovePreviewComment) return;
                   await onRemovePreviewComment(commentId);
-                  setActiveCommentTarget(null);
+                  clearBoardComposer();
                 }}
+                sending={sendingBoardBatch || streaming}
                 t={t}
               />
             ) : null}
