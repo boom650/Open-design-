@@ -602,6 +602,47 @@ function normalizeLocalAuthority(value) {
   }
 }
 
+function configuredPublicOrigins() {
+  const raw = process.env.OD_ALLOWED_ORIGINS || '';
+  const origins = new Set();
+  for (const value of raw.split(/[\s,]+/)) {
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:')
+        && parsed.pathname === '/'
+        && !parsed.search
+        && !parsed.hash
+        && !parsed.username
+        && !parsed.password) {
+        origins.add(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed operator-provided origins.
+    }
+  }
+  return origins;
+}
+
+function configuredPublicAuthorities() {
+  const authorities = new Set();
+  const rawHosts = process.env.OD_ALLOWED_HOSTS || '';
+  for (const value of rawHosts.split(/[\s,]+/)) {
+    const authority = normalizeLocalAuthority(value);
+    if (authority) authorities.add(`${authority.hostname}${authority.port ? `:${authority.port}` : ''}`);
+  }
+  for (const origin of configuredPublicOrigins()) {
+    try {
+      const parsed = new URL(origin);
+      authorities.add(`${parsed.hostname.toLowerCase().replace(/\.$/, '')}${parsed.port ? `:${parsed.port}` : ''}`);
+    } catch {
+      // configuredPublicOrigins already validates, keep this defensive.
+    }
+  }
+  return authorities;
+}
+
 function isLoopbackHostname(hostname) {
   const normalized = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (normalized === 'localhost') return true;
@@ -629,6 +670,7 @@ function localOriginFromHeader(value) {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     if (parsed.pathname !== '/' || parsed.search || parsed.hash || parsed.username || parsed.password) return null;
+    if (configuredPublicOrigins().has(parsed.origin)) return parsed.origin;
     if (!isLoopbackHostname(parsed.hostname)) return null;
     return parsed.origin;
   } catch {
@@ -646,7 +688,8 @@ function validateLocalDaemonRequest(req) {
   }
 
   const host = normalizeLocalAuthority(req.get('host'));
-  if (!host || !isLoopbackHostname(host.hostname)) {
+  const hostAuthority = host ? `${host.hostname}${host.port ? `:${host.port}` : ''}` : null;
+  if (!host || (!isLoopbackHostname(host.hostname) && !configuredPublicAuthorities().has(hostAuthority))) {
     return {
       ok: false,
       message: 'request host must be a loopback daemon address',
@@ -1013,15 +1056,16 @@ export async function startServer({ port = 7456, host = process.env.OD_BIND_HOST
     if (webPort && webPort !== resolvedPort) ports.push(webPort);
     const schemes = ['http', 'https'];
     const loopbackHosts = ['127.0.0.1', 'localhost', '[::1]'];
-    return new Set(
-      ports.flatMap((p) => [
+    return new Set([
+      ...configuredPublicOrigins(),
+      ...ports.flatMap((p) => [
         ...schemes.flatMap((s) => loopbackHosts.map((h) => `${s}://${h}:${p}`)),
         // When bound to a specific non-loopback address (e.g. Tailscale,
         // LAN IP, or 0.0.0.0), allow browser requests from that address
         // too so the documented --host escape hatch remains usable.
         ...schemes.map((s) => `${s}://${host}:${p}`),
       ]),
-    );
+    ]);
   }
 
   // Routes that serve content to sandboxed iframes (Origin: null) for
@@ -4564,12 +4608,13 @@ export function isLocalSameOrigin(req, port) {
   if (webPort && webPort !== port) ports.push(webPort);
   const bindHost = process.env.OD_BIND_HOST || '127.0.0.1';
   const loopbackHosts = ['127.0.0.1', 'localhost', '[::1]'];
-  const allowedHosts = new Set(
-    ports.flatMap((p) => [
+  const allowedHosts = new Set([
+    ...configuredPublicAuthorities(),
+    ...ports.flatMap((p) => [
       ...loopbackHosts.map((h) => `${h}:${p}`),
       `${bindHost}:${p}`,
     ]),
-  );
+  ]);
 
   // Reject unknown Host first (DNS rebinding / Host header attack)
   if (!allowedHosts.has(host)) return false;
@@ -4578,11 +4623,12 @@ export function isLocalSameOrigin(req, port) {
   if (origin == null || origin === '') return true;
 
   const schemes = ['http', 'https'];
-  const allowedOrigins = new Set(
-    ports.flatMap((p) => [
+  const allowedOrigins = new Set([
+    ...configuredPublicOrigins(),
+    ...ports.flatMap((p) => [
       ...schemes.flatMap((s) => loopbackHosts.map((h) => `${s}://${h}:${p}`)),
       ...schemes.map((s) => `${s}://${bindHost}:${p}`),
     ]),
-  );
+  ]);
   return allowedOrigins.has(String(origin));
 }

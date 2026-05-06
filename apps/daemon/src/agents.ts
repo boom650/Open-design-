@@ -940,6 +940,10 @@ export function buildLiveArtifactsMcpServersForAgent(def, { enabled = true, comm
       name: 'open-design-live-artifacts',
       command,
       args: [...argsPrefix, 'mcp', 'live-artifacts'],
+      // Hermes ACP validates stdio MCP servers with a required env field.
+      // Passing an empty list keeps the descriptor portable while satisfying
+      // strict ACP schemas that reject omitted env as Invalid params.
+      env: [],
     },
   ];
 }
