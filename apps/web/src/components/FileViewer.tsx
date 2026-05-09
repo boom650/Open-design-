@@ -1,4 +1,6 @@
-import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { APP_CHROME_FILE_ACTIONS_ID } from './AppChromeHeader';
 import { MarkdownRenderer, artifactRendererRegistry } from '../artifacts/renderer-registry';
 import { renderMarkdownToSafeHtml } from '../artifacts/markdown';
 import { useT } from '../i18n';
@@ -11,6 +13,7 @@ import {
   CLOUDFLARE_PAGES_PROVIDER_ID,
   DEFAULT_DEPLOY_PROVIDER_ID,
   deployProjectFile,
+  fetchCloudflarePagesZones,
   fetchDeployConfig,
   fetchProjectDeployments,
   fetchProjectFilePreview,
@@ -22,6 +25,7 @@ import {
   refreshLiveArtifact,
   updateDeployConfig,
   type WebDeployConfigResponse,
+  type WebCloudflarePagesDeploySelection,
   type WebDeploymentInfo,
   type WebDeployProjectFileResponse,
   type WebDeployProviderId,
@@ -34,6 +38,7 @@ import {
   exportAsJsx,
   exportAsMd,
   exportAsPdf,
+  exportProjectAsPdf,
   exportProjectAsZip,
   exportReactComponentAsHtml,
   exportReactComponentAsZip,
@@ -96,6 +101,19 @@ type DeployProviderOption = {
     | 'fileViewer.cloudflareApiToken';
   accountIdLabelKey?: 'fileViewer.cloudflareAccountId';
   accountIdHintKey?: 'fileViewer.cloudflareAccountIdHint';
+};
+type CloudflarePagesZoneOption = {
+  id: string;
+  name: string;
+  status?: string;
+  type?: string;
+};
+type DeployResultCard = {
+  id: string;
+  label: string;
+  url: string;
+  status: string;
+  message?: string;
 };
 const MAX_BRIDGE_COORDINATE = 1_000_000;
 
@@ -162,6 +180,22 @@ const DEPLOY_PROVIDER_OPTIONS: DeployProviderOption[] = [
 
 function getDeployProviderOption(providerId: WebDeployProviderId): DeployProviderOption {
   return DEPLOY_PROVIDER_OPTIONS.find((option) => option.id === providerId) ?? DEPLOY_PROVIDER_OPTIONS[0]!;
+}
+
+function normalizeCloudflareDomainPrefixInput(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+function isValidCloudflareDomainPrefixInput(raw: string): boolean {
+  const prefix = normalizeCloudflareDomainPrefixInput(raw);
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(prefix);
+}
+
+function deployResultState(status?: string): 'ready' | 'delayed' | 'protected' | 'failed' {
+  if (status === 'protected') return 'protected';
+  if (status === 'failed' || status === 'conflict') return 'failed';
+  if (status === 'link-delayed' || status === 'pending') return 'delayed';
+  return 'ready';
 }
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
@@ -346,6 +380,7 @@ export function LiveArtifactViewer({
   onRefreshArtifacts?: () => Promise<void> | void;
 }) {
   const t = useT();
+  const tabs = useMemo(() => liveArtifactViewerTabs(t), [t]);
   const [mode, setMode] = useState<LiveArtifactViewerTab>('preview');
   const [detail, setDetail] = useState<LiveArtifact | null>(null);
   const [loading, setLoading] = useState(true);
@@ -356,6 +391,34 @@ export function LiveArtifactViewer({
   const [refreshSuccess, setRefreshSuccess] = useState<string | null>(null);
   const [refreshEvents, setRefreshEvents] = useState<LiveArtifactRefreshEvent[]>([]);
   const [refreshHistory, setRefreshHistory] = useState<LiveArtifactRefreshLogEntry[]>([]);
+  const [presentMenuOpen, setPresentMenuOpen] = useState(false);
+  const [inTabPresent, setInTabPresent] = useState(false);
+  const previewBodyRef = useRef<HTMLDivElement | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const presentWrapRef = useRef<HTMLDivElement | null>(null);
+  const [chromeActionsHost, setChromeActionsHost] = useState<HTMLElement | null>(null);
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    setChromeActionsHost(document.getElementById(APP_CHROME_FILE_ACTIONS_ID));
+  }, []);
+  useEffect(() => {
+    if (!presentMenuOpen) return;
+    const onPointer = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (target.closest('.present-wrap')) return;
+      setPresentMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPresentMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointer);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onPointer);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [presentMenuOpen]);
 
   useEffect(() => {
     setRefreshError(null);
@@ -512,8 +575,78 @@ export function LiveArtifactViewer({
   const currentRefreshStatus = detail?.refreshStatus ?? liveArtifact.refreshStatus;
   const isRunning = refreshing || currentRefreshStatus === 'running';
 
+  const presentInThisTab = () => {
+    setPresentMenuOpen(false);
+    setMode('preview');
+    setInTabPresent(true);
+  };
+  const presentFullscreen = () => {
+    setPresentMenuOpen(false);
+    setMode('preview');
+    const target = previewBodyRef.current ?? iframeRef.current;
+    if (target?.requestFullscreen) {
+      void target.requestFullscreen().catch(() => {});
+    }
+  };
+  const presentNewTab = () => {
+    setPresentMenuOpen(false);
+    if (typeof window === 'undefined') return;
+    window.open(liveArtifactPreviewUrl(projectId, liveArtifact.artifactId), '_blank', 'noopener,noreferrer');
+  };
+  useEffect(() => {
+    if (!inTabPresent) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setInTabPresent(false);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [inTabPresent]);
+
   return (
-    <div className="viewer html-viewer live-artifact-viewer">
+    <div className={`viewer html-viewer live-artifact-viewer${inTabPresent ? ' is-tab-present' : ''}`}>
+      {((node: ReactNode) => (
+        chromeActionsHost ? createPortal(node, chromeActionsHost) : node
+      ))(
+        <div className="present-wrap chrome-present-wrap" ref={presentWrapRef}>
+          <button
+            className="chrome-action chrome-action-secondary present-trigger"
+            aria-haspopup="menu"
+            aria-expanded={presentMenuOpen}
+            onClick={() => setPresentMenuOpen((v) => !v)}
+          >
+            <Icon name="present" size={13} />
+            <span>{t('fileViewer.present')}</span>
+            <Icon name="chevron-down" size={11} />
+          </button>
+          {presentMenuOpen ? (
+            <div className="present-menu" role="menu">
+              <button role="menuitem" onClick={presentInThisTab}>
+                <span className="present-icon"><Icon name="eye" size={13} /></span>{' '}
+                {t('fileViewer.presentInTab')}
+              </button>
+              <button role="menuitem" onClick={presentFullscreen}>
+                <span className="present-icon"><Icon name="play" size={13} /></span>{' '}
+                {t('fileViewer.presentFullscreen')}
+              </button>
+              <button role="menuitem" onClick={presentNewTab}>
+                <span className="present-icon"><Icon name="share" size={13} /></span>{' '}
+                {t('fileViewer.presentNewTab')}
+              </button>
+            </div>
+          ) : null}
+        </div>
+      )}
+      {inTabPresent ? (
+        <button
+          type="button"
+          className="present-exit-btn"
+          onClick={() => setInTabPresent(false)}
+          title={t('common.exitFullscreen')}
+          aria-label={t('common.exitFullscreen')}
+        >
+          <Icon name="close" size={14} />
+        </button>
+      ) : null}
       <div className="viewer-toolbar">
         <div className="viewer-toolbar-left">
           <button
@@ -528,7 +661,7 @@ export function LiveArtifactViewer({
         </div>
         <div className="viewer-toolbar-actions">
           <div className="viewer-tabs">
-            {LIVE_ARTIFACT_VIEWER_TABS.map((tab) => (
+            {tabs.map((tab) => (
               <button
                 key={tab.id}
                 type="button"
@@ -634,20 +767,23 @@ export function LiveArtifactViewer({
           />
         ) : null}
         {mode === 'preview' ? (
-          <div
-            style={{
-              width: `${100 / previewScale}%`,
-              height: `${100 / previewScale}%`,
-              transform: `scale(${previewScale})`,
-              transformOrigin: '0 0',
-            }}
-          >
-            <iframe
-              data-testid="live-artifact-preview-frame"
-              title={liveArtifact.title}
-              sandbox="allow-scripts"
-              src={previewUrl}
-            />
+          <div ref={previewBodyRef} className="live-artifact-preview-frame-host">
+            <div
+              style={{
+                width: `${100 / previewScale}%`,
+                height: `${100 / previewScale}%`,
+                transform: `scale(${previewScale})`,
+                transformOrigin: '0 0',
+              }}
+            >
+              <iframe
+                ref={iframeRef}
+                data-testid="live-artifact-preview-frame"
+                title={liveArtifact.title}
+                sandbox="allow-scripts allow-popups"
+                src={previewUrl}
+              />
+            </div>
           </div>
         ) : loading ? (
           <div className="viewer-empty">{t('fileViewer.loading')}</div>
@@ -658,7 +794,7 @@ export function LiveArtifactViewer({
             reloadKey={reloadKey}
           />
         ) : mode === 'data' ? (
-          <JsonPanel value={dataPayload} emptyLabel="No data.json cache available." />
+          <JsonPanel value={dataPayload} emptyLabel={t('liveArtifact.viewer.dataEmpty')} />
         ) : (
           <LiveArtifactRefreshHistoryPanel
             liveArtifact={detail}
@@ -717,16 +853,27 @@ function refreshErrorMessage(error: unknown, t: TranslateFn): string {
   return t('liveArtifact.refresh.genericFailure');
 }
 
-const LIVE_ARTIFACT_VIEWER_TABS: Array<{ id: LiveArtifactViewerTab; label: string }> = [
-  { id: 'preview', label: 'Preview' },
-  { id: 'code', label: 'Code' },
-  { id: 'data', label: 'Data' },
-  { id: 'refresh-history', label: 'Refresh history' },
-];
+function liveArtifactViewerTabs(t: TranslateFn): Array<{ id: LiveArtifactViewerTab; label: string }> {
+  return [
+    { id: 'preview', label: t('liveArtifact.viewer.tabPreview') },
+    { id: 'code', label: t('liveArtifact.viewer.tabCode') },
+    { id: 'data', label: t('liveArtifact.viewer.tabData') },
+    { id: 'refresh-history', label: t('liveArtifact.viewer.tabRefreshHistory') },
+  ];
+}
 
 type LiveArtifactCodeVariant = 'template' | 'rendered-source';
 
-function LiveArtifactCodePanel({ projectId, artifactId, reloadKey }: { projectId: string; artifactId: string; reloadKey: number }) {
+function LiveArtifactCodePanel({
+  projectId,
+  artifactId,
+  reloadKey,
+}: {
+  projectId: string;
+  artifactId: string;
+  reloadKey: number;
+}) {
+  const t = useT();
   const [variant, setVariant] = useState<LiveArtifactCodeVariant>('template');
   const [code, setCode] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -752,38 +899,45 @@ function LiveArtifactCodePanel({ projectId, artifactId, reloadKey }: { projectId
     <div className="live-artifact-code-panel">
       <div className="live-artifact-code-header">
         <div className="live-artifact-code-copy">
-          <strong>{variant === 'template' ? 'Template HTML' : 'Rendered HTML'}</strong>
+          <strong>
+            {variant === 'template'
+              ? t('liveArtifact.viewer.code.templateHeading')
+              : t('liveArtifact.viewer.code.renderedHeading')}
+          </strong>
           <span>
             {variant === 'template'
-              ? 'The editable template used with data.json to generate the preview.'
-              : 'The generated index.html currently loaded by Preview.'}
+              ? t('liveArtifact.viewer.code.templateHelp')
+              : t('liveArtifact.viewer.code.renderedHelp')}
           </span>
         </div>
-        <div className="viewer-tabs live-artifact-code-tabs" aria-label="Code variant">
+        <div
+          className="viewer-tabs live-artifact-code-tabs"
+          aria-label={t('liveArtifact.viewer.code.variantAria')}
+        >
           <button
             type="button"
             className={`viewer-tab ${variant === 'template' ? 'active' : ''}`}
             onClick={() => setVariant('template')}
           >
-            Template
+            {t('liveArtifact.viewer.code.variantTemplate')}
           </button>
           <button
             type="button"
             className={`viewer-tab ${variant === 'rendered-source' ? 'active' : ''}`}
             onClick={() => setVariant('rendered-source')}
           >
-            Rendered
+            {t('liveArtifact.viewer.code.variantRendered')}
           </button>
         </div>
       </div>
       {loading ? (
-        <div className="viewer-empty">Loading code…</div>
+        <div className="viewer-empty">{t('liveArtifact.viewer.code.loading')}</div>
       ) : failed ? (
-        <div className="viewer-empty">Code is not available yet.</div>
+        <div className="viewer-empty">{t('liveArtifact.viewer.code.unavailable')}</div>
       ) : code && code.trim().length > 0 ? (
         <pre className="viewer-source">{code}</pre>
       ) : (
-        <div className="viewer-empty">This code file is empty.</div>
+        <div className="viewer-empty">{t('liveArtifact.viewer.code.empty')}</div>
       )}
     </div>
   );
@@ -1313,12 +1467,12 @@ function BoardComposerPopover({
       }}
     >
       <div className="comment-popover-head">
-        <div>
+        <div title={target.elementId}>
           <strong id={titleId}>{target.elementId}</strong>
           <span>{target.label}</span>
           <span>{selectionKindLabel(target.selectionKind, target.memberCount)}</span>
         </div>
-        <button type="button" className="ghost" onClick={onClose}>
+        <button type="button" className="ghost" onClick={onClose} title={t('common.close')}>
           {t('common.close')}
         </button>
       </div>
@@ -1368,14 +1522,16 @@ function BoardComposerPopover({
         >
           Add note
         </button>
-        <button
-          type="button"
-          className="ghost"
-          disabled={target.selectionKind === 'pod' || !draft.trim()}
-          onClick={() => void onSaveComment()}
-        >
-          Save comment
-        </button>
+        {target.selectionKind === 'pod' ? null : (
+          <button
+            type="button"
+            className="ghost"
+            disabled={!draft.trim()}
+            onClick={() => void onSaveComment()}
+          >
+            Save comment
+          </button>
+        )}
         <button
           type="button"
           className="primary"
@@ -1507,7 +1663,7 @@ function InspectPanel({
     <aside className="inspect-panel" data-testid="inspect-panel">
       <header className="inspect-panel-head">
         <div className="inspect-panel-title">
-          <strong>{target.label || target.elementId}</strong>
+          <strong title={target.label || target.elementId}>{target.label || target.elementId}</strong>
           <code title={target.selector}>{target.elementId}</code>
         </div>
         <button type="button" className="ghost" onClick={onClose} aria-label="Close inspect">
@@ -2796,6 +2952,8 @@ function HtmlViewer({
   const [source, setSource] = useState<string | null>(liveHtml ?? null);
   const [inlinedSource, setInlinedSource] = useState<string | null>(null);
   const [zoom, setZoom] = useState(100);
+  const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
+  const zoomMenuRef = useRef<HTMLDivElement | null>(null);
   const [presentMenuOpen, setPresentMenuOpen] = useState(false);
   const [shareMenuOpen, setShareMenuOpen] = useState(false);
   // Template save UX. We surface a transient "Saved" pill in the share
@@ -2815,17 +2973,25 @@ function HtmlViewer({
   const [savingDeployConfig, setSavingDeployConfig] = useState(false);
   const [deployError, setDeployError] = useState<string | null>(null);
   const [deployResult, setDeployResult] = useState<WebDeployProjectFileResponse | null>(null);
-  const [copiedDeployLink, setCopiedDeployLink] = useState(false);
+  const [copiedDeployLink, setCopiedDeployLink] = useState<string | null>(null);
   const [deployProviderId, setDeployProviderId] = useState<WebDeployProviderId>(DEFAULT_DEPLOY_PROVIDER_ID);
   const [deployToken, setDeployToken] = useState('');
   const [teamId, setTeamId] = useState('');
   const [teamSlug, setTeamSlug] = useState('');
   const [cloudflareAccountId, setCloudflareAccountId] = useState('');
+  const [cloudflareZones, setCloudflareZones] = useState<CloudflarePagesZoneOption[]>([]);
+  const [cloudflareZonesLoading, setCloudflareZonesLoading] = useState(false);
+  const [cloudflareZonesError, setCloudflareZonesError] = useState<string | null>(null);
+  const [cloudflareZoneId, setCloudflareZoneId] = useState('');
+  const [cloudflareDomainPrefix, setCloudflareDomainPrefix] = useState('');
+  const deployProviderLoadSeqRef = useRef(0);
   const [inTabPresent, setInTabPresent] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [boardMode, setBoardMode] = useState(false);
   const [boardTool, setBoardTool] = useState<BoardTool>('inspect');
   const [inspectMode, setInspectMode] = useState(false);
+  // for hint managing hint box state
+  const [openHintBox, setOpenHintBox] = useState(true);
   const [manualEditMode, setManualEditMode] = useState(false);
   const [manualEditTargets, setManualEditTargets] = useState<ManualEditTarget[]>([]);
   const [selectedManualEditTarget, setSelectedManualEditTarget] = useState<ManualEditTarget | null>(null);
@@ -2898,6 +3064,22 @@ function HtmlViewer({
     setTeamId(matchingConfig?.teamId || '');
     setTeamSlug(matchingConfig?.teamSlug || '');
     setCloudflareAccountId(matchingConfig?.accountId || '');
+    setCloudflareZoneId(matchingConfig?.cloudflarePages?.lastZoneId || '');
+    setCloudflareDomainPrefix(matchingConfig?.cloudflarePages?.lastDomainPrefix || '');
+  }
+
+  function cloudflareConfigHintsFromForm() {
+    const zone = cloudflareZones.find((item) => item.id === cloudflareZoneId);
+    const hints = {
+      ...(cloudflareZoneId.trim() ? { lastZoneId: cloudflareZoneId.trim() } : {}),
+      ...((zone?.name || deployConfig?.cloudflarePages?.lastZoneName)
+        ? { lastZoneName: zone?.name || deployConfig?.cloudflarePages?.lastZoneName }
+        : {}),
+      ...(cloudflareDomainPrefix.trim()
+        ? { lastDomainPrefix: normalizeCloudflareDomainPrefixInput(cloudflareDomainPrefix) }
+        : {}),
+    };
+    return Object.keys(hints).length > 0 ? hints : undefined;
   }
 
   function buildDeployConfigRequest(providerId: WebDeployProviderId): WebUpdateDeployConfigRequest {
@@ -2907,6 +3089,7 @@ function HtmlViewer({
         providerId,
         token,
         accountId: cloudflareAccountId.trim(),
+        cloudflarePages: cloudflareConfigHintsFromForm(),
       };
     }
     return {
@@ -2921,6 +3104,8 @@ function HtmlViewer({
     providerId: WebDeployProviderId,
     options?: { fallbackToExisting?: boolean },
   ) {
+    const requestSeq = ++deployProviderLoadSeqRef.current;
+    setDeployProviderId(providerId);
     const deployments = await fetchProjectDeployments(projectId);
     const nextDeploymentsByProvider = deploymentMapForCurrentFile(deployments);
     const exactDeployment = nextDeploymentsByProvider[providerId] ?? null;
@@ -2931,11 +3116,46 @@ function HtmlViewer({
     // Use the explicit providerId for config/form so a fallback deployment from
     // another provider only fills the existing-URL display, never the form/credentials.
     const config = await fetchDeployConfig(providerId);
+    if (requestSeq !== deployProviderLoadSeqRef.current) {
+      return { config: null, currentDeployment: null };
+    }
     syncDeployFormFromConfig(providerId, config);
     setDeploymentsByProvider(nextDeploymentsByProvider);
     setDeployment(currentDeployment ?? null);
     setDeployResult(currentDeployment ?? null);
+    if (providerId === CLOUDFLARE_PAGES_PROVIDER_ID && config?.configured) {
+      void loadCloudflareZones(config, { requestSeq });
+    }
     return { config, currentDeployment };
+  }
+
+  async function loadCloudflareZones(
+    config: WebDeployConfigResponse | null = deployConfig,
+    options?: { requestSeq?: number },
+  ) {
+    if (!config?.configured || config.providerId !== CLOUDFLARE_PAGES_PROVIDER_ID) return;
+    const requestSeq = options?.requestSeq ?? deployProviderLoadSeqRef.current;
+    setCloudflareZonesLoading(true);
+    setCloudflareZonesError(null);
+    try {
+      const response = await fetchCloudflarePagesZones();
+      if (requestSeq !== deployProviderLoadSeqRef.current) return;
+      const zones = response?.zones ?? [];
+      setCloudflareZones(zones);
+      const hintedZoneId = response?.cloudflarePages?.lastZoneId || config.cloudflarePages?.lastZoneId || '';
+      const nextZoneId = hintedZoneId && zones.some((zone) => zone.id === hintedZoneId)
+        ? hintedZoneId
+        : zones[0]?.id || '';
+      setCloudflareZoneId(nextZoneId);
+      const hintedPrefix = response?.cloudflarePages?.lastDomainPrefix || config.cloudflarePages?.lastDomainPrefix || '';
+      if (hintedPrefix) setCloudflareDomainPrefix(hintedPrefix);
+    } catch (err) {
+      if (requestSeq !== deployProviderLoadSeqRef.current) return;
+      setCloudflareZones([]);
+      setCloudflareZonesError(err instanceof Error ? err.message : t('fileViewer.cloudflareZonesLoadFailed'));
+    } finally {
+      if (requestSeq === deployProviderLoadSeqRef.current) setCloudflareZonesLoading(false);
+    }
   }
 
   // Slide deck nav state: the iframe posts the active index + total count
@@ -2947,6 +3167,11 @@ function HtmlViewer({
   const previewBodyRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const shareRef = useRef<HTMLDivElement | null>(null);
+  const [chromeActionsHost, setChromeActionsHost] = useState<HTMLElement | null>(null);
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    setChromeActionsHost(document.getElementById(APP_CHROME_FILE_ACTIONS_ID));
+  }, []);
 
   useEffect(() => {
     liveCommentTargetsRef.current = liveCommentTargets;
@@ -2971,7 +3196,7 @@ function HtmlViewer({
     let cancelled = false;
     setDeployResult(null);
     setDeployError(null);
-    setCopiedDeployLink(false);
+    setCopiedDeployLink(null);
     setDeployPhase('idle');
     void fetchProjectDeployments(projectId).then((items) => {
       if (cancelled) return;
@@ -3081,6 +3306,58 @@ function HtmlViewer({
     if (!win) return;
     win.postMessage({ type: 'od:inspect-mode', enabled: inspectMode }, '*');
   }, [inspectMode, srcDoc]);
+
+  // Mirror the bridge's `od:comment-targets` broadcast into
+  // `liveCommentTargets` whenever EITHER Inspect or Comments mode is
+  // active. The boardMode-only useEffect below still handles its
+  // own comment-specific events (hover / click target / pod), but
+  // the targets list itself is mode-agnostic — it's just "which
+  // elements on the page carry data-od-id / data-screen-label".
+  // Without this listener Inspect mode never learns the artifact's
+  // annotation count, and the empty-state hint added for #890 would
+  // misfire (always firing in Inspect mode, even on annotated
+  // artifacts) because the comment-mode listener short-circuits on
+  // `!boardMode`. Issue #890.
+  useEffect(() => {
+    if (!inspectMode && !boardMode) {
+      setLiveCommentTargets((current) => (current.size > 0 ? new Map() : current));
+      return;
+    }
+    function onMessage(ev: MessageEvent) {
+      if (ev.source !== iframeRef.current?.contentWindow) return;
+      const data = ev.data as
+        | {
+            type?: string;
+            targets?: Array<Partial<PreviewCommentSnapshot>>;
+          }
+        | null;
+      if (data?.type !== 'od:comment-targets' || !Array.isArray(data.targets)) return;
+      const next = new Map<string, PreviewCommentSnapshot>();
+      data.targets.forEach((item) => {
+        const elementId = String(item?.elementId || '');
+        if (!elementId) return;
+        next.set(elementId, {
+          filePath: file.name,
+          elementId,
+          selector: String(item?.selector || ''),
+          label: String(item?.label || ''),
+          text: String(item?.text || ''),
+          position: {
+            x: clampBridgeCoordinate(item?.position?.x),
+            y: clampBridgeCoordinate(item?.position?.y),
+            width: clampBridgeCoordinate(item?.position?.width),
+            height: clampBridgeCoordinate(item?.position?.height),
+          },
+          htmlHint: String(item?.htmlHint || ''),
+          selectionKind: 'element',
+          memberCount: undefined,
+        });
+      });
+      setLiveCommentTargets(next);
+    }
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [inspectMode, boardMode, file.name]);
 
   useEffect(() => {
     setActiveCommentTarget(null);
@@ -3583,6 +3860,23 @@ function HtmlViewer({
   }, [presentMenuOpen]);
 
   useEffect(() => {
+    if (!zoomMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (!zoomMenuRef.current) return;
+      if (!zoomMenuRef.current.contains(e.target as Node)) setZoomMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setZoomMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [zoomMenuOpen]);
+
+  useEffect(() => {
     if (!shareMenuOpen) return;
     const onDocClick = (e: MouseEvent) => {
       if (!shareRef.current) return;
@@ -3667,7 +3961,7 @@ function HtmlViewer({
     setShareMenuOpen(false);
     setDeployModalOpen(true);
     setDeployError(null);
-    setCopiedDeployLink(false);
+    setCopiedDeployLink(null);
     setDeployPhase('idle');
     await loadDeployProvider(nextProviderId, { fallbackToExisting: true });
   }
@@ -3696,6 +3990,9 @@ function HtmlViewer({
         throw new Error(t('fileViewer.deployProviderConfigSaveFailed', { provider: deployProviderLabel }));
       }
       syncDeployFormFromConfig(deployProviderId, config);
+      if (deployProviderId === CLOUDFLARE_PAGES_PROVIDER_ID) {
+        await loadCloudflareZones(config);
+      }
       return config;
     } catch (err) {
       setDeployError(err instanceof Error ? err.message : t('fileViewer.deployProviderConfigSaveFailed', { provider: deployProviderLabel }));
@@ -3705,19 +4002,45 @@ function HtmlViewer({
     }
   }
 
+  function buildCloudflarePagesDeploySelection(): WebCloudflarePagesDeploySelection | undefined {
+    if (deployProviderId !== CLOUDFLARE_PAGES_PROVIDER_ID) return undefined;
+    const prefix = normalizeCloudflareDomainPrefixInput(cloudflareDomainPrefix);
+    if (!prefix) return undefined;
+    if (!isValidCloudflareDomainPrefixInput(prefix)) {
+      throw new Error(t('fileViewer.cloudflareDomainPrefixInvalid'));
+    }
+    const zone = cloudflareZones.find((item) => item.id === cloudflareZoneId);
+    if (!zone) {
+      throw new Error(t('fileViewer.cloudflareZoneRequired'));
+    }
+    return {
+      zoneId: zone.id,
+      zoneName: zone.name,
+      domainPrefix: prefix,
+    };
+  }
+
   async function deployToSelectedProvider() {
     setDeploying(true);
     setDeployPhase('deploying');
     setDeployError(null);
-    setCopiedDeployLink(false);
+    setCopiedDeployLink(null);
     try {
+      const cloudflarePagesSelection = buildCloudflarePagesDeploySelection();
       const typedToken = deployToken.trim();
       const hasNewToken = typedToken && typedToken !== deployConfig?.tokenMask;
+      const cloudflareHints = cloudflareConfigHintsFromForm();
+      const cloudflareHintsChanged = deployProviderId === CLOUDFLARE_PAGES_PROVIDER_ID && Boolean(
+        cloudflareHints?.lastZoneId !== deployConfig?.cloudflarePages?.lastZoneId ||
+        cloudflareHints?.lastZoneName !== deployConfig?.cloudflarePages?.lastZoneName ||
+        cloudflareHints?.lastDomainPrefix !== deployConfig?.cloudflarePages?.lastDomainPrefix,
+      );
       const needsConfigSave =
         hasNewToken ||
         teamId.trim() !== (deployConfig?.teamId || '') ||
         teamSlug.trim() !== (deployConfig?.teamSlug || '') ||
         cloudflareAccountId.trim() !== (deployConfig?.accountId || '') ||
+        cloudflareHintsChanged ||
         !deployConfig?.configured;
       if (needsConfigSave) {
         const nextConfig = await saveDeployConfig();
@@ -3728,7 +4051,7 @@ function HtmlViewer({
         }
       }
       setDeployPhase('preparing-link');
-      const next = await deployProjectFile(projectId, file.name, deployProviderId);
+      const next = await deployProjectFile(projectId, file.name, deployProviderId, cloudflarePagesSelection);
       setDeploymentsByProvider((current) => ({
         ...current,
         [next.providerId]: next,
@@ -3782,8 +4105,10 @@ function HtmlViewer({
       document.execCommand('copy');
       document.body.removeChild(textarea);
     }
-    setCopiedDeployLink(true);
-    window.setTimeout(() => setCopiedDeployLink(false), 1800);
+    setCopiedDeployLink(safeUrl);
+    window.setTimeout(() => {
+      setCopiedDeployLink((current) => (current === safeUrl ? null : current));
+    }, 1800);
   }
 
   function presentInThisTab() {
@@ -3864,19 +4189,70 @@ function HtmlViewer({
     }
   }
 
-  const showPresent = effectiveDeck && source !== null;
+  const showPresent = source !== null;
   const canShare = source !== null;
   const exportTitle = file.name.replace(/\.html?$/i, '') || file.name;
   const canPptx = canShare && Boolean(onExportAsPptx) && !streaming;
   const boardAvailable = source !== null;
   const activeDeployment = deployResult || deployment;
   const activeDeployedUrl = activeDeployment?.url?.trim() || '';
-  const activeDeploymentReady = activeDeployment?.status === 'ready';
   const activeDeploymentDelayed = activeDeployment?.status === 'link-delayed';
   const activeDeploymentProtected = activeDeployment?.status === 'protected';
-  const activeDeploymentNeedsRetry = activeDeploymentDelayed || activeDeploymentProtected;
+  const activeCloudflarePages = activeDeployment?.providerId === CLOUDFLARE_PAGES_PROVIDER_ID
+    ? activeDeployment.cloudflarePages
+    : undefined;
+  const activeCloudflareCustomDomain = activeCloudflarePages?.customDomain;
   const deployProvider = getDeployProviderOption(deployProviderId);
   const deployProviderLabel = t(deployProvider.labelKey);
+  const selectedCloudflareZone = cloudflareZones.find((zone) => zone.id === cloudflareZoneId) ?? null;
+  const normalizedCloudflarePrefix = normalizeCloudflareDomainPrefixInput(cloudflareDomainPrefix);
+  const cloudflareHostnamePreview =
+    selectedCloudflareZone && normalizedCloudflarePrefix
+      ? `${normalizedCloudflarePrefix}.${selectedCloudflareZone.name}`
+      : '';
+  const deployResultCards: DeployResultCard[] = activeCloudflarePages
+    ? (() => {
+        const cards: DeployResultCard[] = [];
+        const pagesDevUrl = activeCloudflarePages.pagesDev?.url || activeDeployedUrl;
+        if (pagesDevUrl) {
+          cards.push({
+            id: 'pages-dev',
+            label: t('fileViewer.cloudflarePagesDevLinkLabel'),
+            url: pagesDevUrl,
+            status: activeCloudflarePages.pagesDev?.status || activeDeployment?.status || 'link-delayed',
+            message: activeCloudflarePages.pagesDev?.statusMessage,
+          });
+        }
+        if (activeCloudflareCustomDomain?.url) {
+          cards.push({
+            id: 'custom-domain',
+            label: t('fileViewer.cloudflareCustomDomainLinkLabel'),
+            url: activeCloudflareCustomDomain.url,
+            status: activeCloudflareCustomDomain.status,
+            message:
+              activeCloudflareCustomDomain.errorMessage ||
+              activeCloudflareCustomDomain.statusMessage,
+          });
+        }
+        return cards;
+      })()
+    : activeDeployedUrl
+      ? [{
+          id: 'default',
+          label: activeDeploymentProtected
+            ? t('fileViewer.deployLinkProtectedLabel')
+            : activeDeploymentDelayed
+              ? t('fileViewer.deployLinkPreparingLabel')
+              : t('fileViewer.deployResultLabel'),
+          url: activeDeployedUrl,
+          status: activeDeployment?.status || 'ready',
+          message: activeDeploymentProtected
+            ? t('fileViewer.deployLinkProtected')
+            : activeDeploymentDelayed
+              ? t('fileViewer.deployLinkDelayed')
+              : activeDeployment?.statusMessage,
+        }]
+      : [];
   const deployActionLabelFor = (providerId: WebDeployProviderId) => {
     const option = getDeployProviderOption(providerId);
     const label = t(option.labelKey);
@@ -3896,13 +4272,20 @@ function HtmlViewer({
       : deployPhase === 'preparing-link'
         ? t('fileViewer.preparingPublicLink')
         : t('fileViewer.deployToProvider', { provider: deployProviderLabel });
-  const copyDeployLabel = copiedDeployLink
-    ? t('fileViewer.copied')
-    : t('fileViewer.copyDeployLink');
-  const copyDeployMenuLabel = (providerLabel: string) =>
-    copiedDeployLink
+  const copyDeployLabel = (url: string) =>
+    copiedDeployLink === url.trim()
+      ? t('fileViewer.copied')
+      : t('fileViewer.copyDeployLink');
+  const copyDeployMenuLabel = (providerLabel: string, url: string) =>
+    copiedDeployLink === url.trim()
       ? t('fileViewer.copied')
       : `${t('fileViewer.copyDeployLink')} · ${providerLabel}`;
+  const statusLabelFor = (state: ReturnType<typeof deployResultState>) => {
+    if (state === 'ready') return t('fileViewer.deployLinkReady');
+    if (state === 'protected') return t('fileViewer.deployLinkProtectedLabel');
+    if (state === 'failed') return t('fileViewer.deployLinkFailed');
+    return t('fileViewer.deployLinkPreparingLabel');
+  };
 
   return (
     <div className="viewer html-viewer">
@@ -3917,6 +4300,20 @@ function HtmlViewer({
           >
             <Icon name="reload" size={14} />
           </button>
+          <div className="viewer-tabs">
+            <button
+              className={`viewer-tab ${mode === 'preview' ? 'active' : ''}`}
+              onClick={() => setMode('preview')}
+            >
+              {t('fileViewer.preview')}
+            </button>
+            <button
+              className={`viewer-tab ${mode === 'source' ? 'active' : ''}`}
+              onClick={() => setMode('source')}
+            >
+              {t('fileViewer.source')}
+            </button>
+          </div>
           {effectiveDeck ? (
             <span
               className="deck-nav"
@@ -3953,6 +4350,8 @@ function HtmlViewer({
               </button>
             </span>
           ) : null}
+        </div>
+        <div className="viewer-toolbar-actions">
           <button
             type="button"
             className={`viewer-toggle${boardMode ? ' active' : ''}`}
@@ -3974,23 +4373,6 @@ function HtmlViewer({
             <span>{t('fileViewer.tweaks')}</span>
             <span className="switch" aria-hidden />
           </button>
-        </div>
-        <div className="viewer-toolbar-actions">
-          <div className="viewer-tabs">
-            <button
-              className={`viewer-tab ${mode === 'preview' ? 'active' : ''}`}
-              onClick={() => setMode('preview')}
-            >
-              {t('fileViewer.preview')}
-            </button>
-            <button
-              className={`viewer-tab ${mode === 'source' ? 'active' : ''}`}
-              onClick={() => setMode('source')}
-            >
-              {t('fileViewer.source')}
-            </button>
-          </div>
-          <span className="viewer-divider" aria-hidden />
           {boardMode ? (
             <>
               <button
@@ -4033,6 +4415,7 @@ function HtmlViewer({
                   setBoardMode(false);
                   clearBoardComposer();
                   setManualEditMode(false);
+                  setOpenHintBox(true);
                 }
                 return next;
               });
@@ -4070,15 +4453,40 @@ function HtmlViewer({
           >
             <Icon name="minus" size={14} />
           </button>
-          <button
-            type="button"
-            className="viewer-action"
-            onClick={() => setZoom(100)}
-            title={t('fileViewer.resetZoom')}
-            style={{ minWidth: 60 }}
-          >
-            <span style={{ fontVariantNumeric: 'tabular-nums' }}>{zoom}%</span>
-          </button>
+          <div className="zoom-menu" ref={zoomMenuRef}>
+            <button
+              type="button"
+              className="viewer-action zoom-trigger"
+              aria-haspopup="menu"
+              aria-expanded={zoomMenuOpen}
+              onClick={() => setZoomMenuOpen((v) => !v)}
+              style={{ minWidth: 64 }}
+            >
+              <span style={{ fontVariantNumeric: 'tabular-nums' }}>{zoom}%</span>
+              <Icon name="chevron-down" size={11} />
+            </button>
+            {zoomMenuOpen ? (
+              <div className="zoom-menu-popover" role="menu">
+                {[50, 75, 100, 125, 150, 200].map((level) => (
+                  <button
+                    key={level}
+                    type="button"
+                    className={`zoom-menu-item${zoom === level ? ' active' : ''}`}
+                    role="menuitem"
+                    onClick={() => {
+                      setZoom(level);
+                      setZoomMenuOpen(false);
+                    }}
+                  >
+                    <span style={{ fontVariantNumeric: 'tabular-nums' }}>{level}%</span>
+                    {zoom === level ? (
+                      <Icon name="check" size={13} />
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
           <button
             type="button"
             className="icon-only"
@@ -4088,11 +4496,15 @@ function HtmlViewer({
           >
             <Icon name="plus" size={14} />
           </button>
-          <span className="viewer-divider" aria-hidden />
+        </div>
+      </div>
+      {((filePrimaryActions: ReactNode) => (
+        chromeActionsHost ? createPortal(filePrimaryActions, chromeActionsHost) : filePrimaryActions
+      ))(<>
           {showPresent ? (
-            <div className="present-wrap">
+            <div className="present-wrap chrome-present-wrap">
               <button
-                className="viewer-action present-trigger"
+                className="chrome-action chrome-action-secondary present-trigger"
                 aria-haspopup="menu"
                 aria-expanded={presentMenuOpen}
                 onClick={() => setPresentMenuOpen((v) => !v)}
@@ -4120,13 +4532,14 @@ function HtmlViewer({
             </div>
           ) : null}
           {canShare ? (
-            <div className="share-menu" ref={shareRef}>
+            <div className="share-menu chrome-share-menu" ref={shareRef}>
               <button
-                className="viewer-action primary"
+                className="chrome-action chrome-action-primary"
                 aria-haspopup="menu"
                 aria-expanded={shareMenuOpen}
                 onClick={() => setShareMenuOpen((v) => !v)}
               >
+                <Icon name="share" size={13} />
                 <span>{t('fileViewer.shareLabel')}</span>
                 <Icon name="chevron-down" size={11} />
               </button>
@@ -4138,7 +4551,13 @@ function HtmlViewer({
                     role="menuitem"
                     onClick={() => {
                       setShareMenuOpen(false);
-                      exportAsPdf(source ?? '', exportTitle, { deck: effectiveDeck });
+                      void exportProjectAsPdf({
+                        deck: effectiveDeck,
+                        fallbackPdf: () => exportAsPdf(source ?? '', exportTitle, { deck: effectiveDeck }),
+                        filePath: file.name,
+                        projectId,
+                        title: exportTitle,
+                      });
                     }}
                   >
                     <span className="share-menu-icon"><Icon name="file" size={14} /></span>
@@ -4265,15 +4684,14 @@ function HtmlViewer({
                       }}
                     >
                       <span className="share-menu-icon"><Icon name="copy" size={14} /></span>
-                      <span>{copyDeployMenuLabel(item.providerLabel)}</span>
+                      <span>{copyDeployMenuLabel(item.providerLabel, item.url)}</span>
                     </button>
                   ))}
                 </div>
               ) : null}
             </div>
           ) : null}
-        </div>
-      </div>
+        </>)}
       <div className="viewer-body" ref={previewBodyRef}>
         {source === null ? (
           <div className="viewer-empty">{t('fileViewer.loading')}</div>
@@ -4418,9 +4836,59 @@ function HtmlViewer({
                 error={inspectError}
               />
             ) : null}
-            {inspectMode && !activeInspectTarget ? (
-              <div className="inspect-empty-hint" data-testid="inspect-empty-hint">
-                Click any element with <code>data-od-id</code> to tune its style.
+            {/*
+              Hint banner for Inspect / Picker modes. The bridge in
+              `apps/web/src/runtime/srcdoc.ts` posts `od:comment-targets`
+              with every element annotated with `data-od-id` /
+              `data-screen-label`, so `liveCommentTargets.size` is the
+              authoritative annotation count for the current artifact.
+
+              Two states:
+              - "has targets": the existing copy ("Click any element with
+                `data-od-id` to tune its style.") for users who just don't
+                see the crosshair cursor.
+              - "no targets" (issue #890): a freeform-generated artifact
+                (e.g. PRD → HTML through a Claude-Code-compatible CLI
+                without a skill) ships zero `data-od-id` annotations. The
+                bridge's click handler walks up to <html>, finds nothing,
+                and bails — clicks no-op silently. The static copy made
+                this look broken; the empty-state copy explains what's
+                missing and how to fix it. Mirrored across Inspect and
+                Picker because the failure surface is identical.
+            */}
+            {(inspectMode || (boardMode && boardTool === 'inspect'))
+              && openHintBox
+              && !activeInspectTarget
+              && !activeCommentTarget ? (
+              <div className="inspect-empty-hint-container">
+                {liveCommentTargets.size === 0 ? (
+                  <div
+                    className="inspect-empty-hint"
+                    data-testid="inspect-empty-hint-no-targets"
+                  >
+                    This artifact has no <code>data-od-id</code>{' '}
+                    annotations yet — ask the agent to add them to the
+                    sections you want to{' '}
+                    {inspectMode ? 'inspect' : 'comment on'}.
+                  </div>
+                ) : (
+                  <div
+                    className="inspect-empty-hint"
+                    data-testid="inspect-empty-hint"
+                  >
+                    Click any element with <code>data-od-id</code> to{' '}
+                    {inspectMode ? 'tune its style' : 'leave a comment'}.
+                  </div>
+                )}
+                <button
+                  type="button"
+                  title="Close Inspect Hint"
+                  aria-label="Close Inspect Hint"
+                  onClick={() => setOpenHintBox(false)}
+                  className="orbit-artifact-ghost"
+                >
+                  <Icon className="" name="close" size={12} />
+                </button>
               </div>
             ) : null}
           </div>
@@ -4518,7 +4986,7 @@ function HtmlViewer({
       ) : null}
       {deployModalOpen ? (
         <div className="modal-backdrop" role="presentation">
-          <div className="modal deploy-modal" role="dialog" aria-modal="true">
+          <div className="modal deploy-modal deploy-flow-modal" role="dialog" aria-modal="true">
             <div className="modal-head">
               <div className="kicker">{deployProviderLabel}</div>
               <h2>{t('fileViewer.deployToProvider', { provider: deployProviderLabel })}</h2>
@@ -4542,13 +5010,21 @@ function HtmlViewer({
               </label>
               <div className="field-label-row">
                 <label htmlFor="deploy-token">{t(deployProvider.tokenLabelKey)}</label>
-                <a
-                  href={deployProvider.tokenLink}
-                  target="_blank"
-                  rel="noreferrer noopener"
-                >
-                  {t(deployProvider.tokenLinkKey)}
-                </a>
+                <div className="field-label-note">
+                  {deployConfig?.configured ? (
+                    <p className="hint">{t(deployProvider.tokenReuseHintKey, { provider: deployProviderLabel })}</p>
+                  ) : null}
+                  {deployProviderId === CLOUDFLARE_PAGES_PROVIDER_ID ? (
+                    <p className="hint">{t('fileViewer.cloudflareApiTokenScopeHint')}</p>
+                  ) : null}
+                  <a
+                    href={deployProvider.tokenLink}
+                    target="_blank"
+                    rel="noreferrer noopener"
+                  >
+                    {t(deployProvider.tokenLinkKey)}
+                  </a>
+                </div>
               </div>
               <input
                 id="deploy-token"
@@ -4569,23 +5045,74 @@ function HtmlViewer({
                   {savingDeployConfig ? t('fileViewer.savingConfig') : t('fileViewer.save')}
                 </button>
               </div>
-              {deployConfig?.configured ? (
-                <p className="hint">{t(deployProvider.tokenReuseHintKey, { provider: deployProviderLabel })}</p>
-              ) : null}
               {deployProviderId === CLOUDFLARE_PAGES_PROVIDER_ID ? (
-                <p className="hint">{t('fileViewer.cloudflareApiTokenScopeHint')}</p>
-              ) : null}
-              {deployProviderId === CLOUDFLARE_PAGES_PROVIDER_ID ? (
-                <div className="deploy-field-grid single-field">
-                  <label>
-                    <span>{t('fileViewer.cloudflareAccountId')}</span>
-                    <input
-                      value={cloudflareAccountId}
-                      onChange={(e) => setCloudflareAccountId(e.target.value)}
-                    />
-                    <span className="field-hint">{t('fileViewer.cloudflareAccountIdHint')}</span>
-                  </label>
-                </div>
+                <>
+                  <div className="deploy-field-grid single-field">
+                    <label>
+                      <span>{t('fileViewer.cloudflareAccountId')}</span>
+                      <input
+                        value={cloudflareAccountId}
+                        onChange={(e) => setCloudflareAccountId(e.target.value)}
+                      />
+                      <span className="field-hint">{t('fileViewer.cloudflareAccountIdHint')}</span>
+                    </label>
+                  </div>
+                  <div className="deploy-field-grid cloudflare-domain-grid">
+                    <label>
+                      <span>{t('fileViewer.cloudflareDomainPrefixLabel')}</span>
+                      <input
+                        value={cloudflareDomainPrefix}
+                        placeholder={t('fileViewer.cloudflareDomainPrefixPlaceholder')}
+                        onChange={(e) => setCloudflareDomainPrefix(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>{t('fileViewer.cloudflareZoneLabel')}</span>
+                      <select
+                        value={cloudflareZoneId}
+                        disabled={cloudflareZonesLoading || (!deployConfig?.configured && !cloudflareZones.length)}
+                        onChange={(e) => setCloudflareZoneId(e.target.value)}
+                      >
+                        {cloudflareZones.length === 0 ? (
+                          <option value="">{t('fileViewer.cloudflareZonePlaceholder')}</option>
+                        ) : null}
+                        {cloudflareZones.map((zone) => (
+                          <option key={zone.id} value={zone.id}>
+                            {zone.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <div className="deploy-config-actions secondary">
+                    <button
+                      type="button"
+                      className="ghost-link button-like"
+                      disabled={cloudflareZonesLoading || !deployConfig?.configured}
+                      onClick={() => {
+                        void loadCloudflareZones();
+                      }}
+                    >
+                      {cloudflareZonesLoading ? t('fileViewer.cloudflareZonesLoading') : t('fileViewer.cloudflareZonesRefresh')}
+                    </button>
+                  </div>
+                  {cloudflareZonesError ? (
+                    <p className="deploy-error">{cloudflareZonesError}</p>
+                  ) : cloudflareZonesLoading ? (
+                    <p className="hint">{t('fileViewer.cloudflareZonesLoading')}</p>
+                  ) : deployConfig?.configured && cloudflareZones.length === 0 ? (
+                    <p className="hint">{t('fileViewer.cloudflareZonesEmpty')}</p>
+                  ) : (
+                    <p className="hint">{t('fileViewer.cloudflareCustomDomainHint')}</p>
+                  )}
+                  {cloudflareDomainPrefix.trim() && !isValidCloudflareDomainPrefixInput(cloudflareDomainPrefix) ? (
+                    <p className="deploy-error">{t('fileViewer.cloudflareDomainPrefixInvalid')}</p>
+                  ) : cloudflareHostnamePreview ? (
+                    <p className="hint">
+                      {t('fileViewer.cloudflareHostnamePreview', { hostname: cloudflareHostnamePreview })}
+                    </p>
+                  ) : null}
+                </>
               ) : (
                 <div className="deploy-field-grid">
                   <label>
@@ -4608,64 +5135,82 @@ function HtmlViewer({
               )}
               <p className="hint">{t(deployProvider.previewHintKey)}</p>
               {deployError ? <p className="deploy-error">{deployError}</p> : null}
-              {activeDeployedUrl ? (
-                <div
-                  className={`deploy-result ${
-                    activeDeploymentProtected ? 'protected' : activeDeploymentDelayed ? 'delayed' : 'ready'
-                  }`}
-                >
-                  <div className="deploy-result-label">
-                    {activeDeploymentProtected
-                      ? t('fileViewer.deployLinkProtectedLabel')
-                      : activeDeploymentDelayed
-                      ? t('fileViewer.deployLinkPreparingLabel')
-                      : t('fileViewer.deployResultLabel')}
-                  </div>
-                  {activeDeploymentNeedsRetry ? (
-                    <p className="deploy-result-message">
-                      {activeDeploymentProtected
-                        ? t('fileViewer.deployLinkProtected')
-                        : t('fileViewer.deployLinkDelayed')}
-                    </p>
-                  ) : null}
-                  <a href={activeDeployedUrl} target="_blank" rel="noreferrer noopener">
-                    {activeDeployedUrl}
-                  </a>
-                  <div className="deploy-result-actions">
-                    {activeDeploymentNeedsRetry ? (
-                      <button
-                        type="button"
-                        className="viewer-action"
-                        disabled={deployPhase === 'preparing-link'}
-                        onClick={() => {
-                          void retryDeploymentLink();
-                        }}
-                      >
-                        {deployPhase === 'preparing-link'
-                          ? t('fileViewer.preparingPublicLink')
-                          : t('fileViewer.retryLink')}
-                      </button>
+              {deployResultCards.length > 0 ? (
+                <div className={`deploy-result-block ${deployResultState(activeDeployment?.status)}`}>
+                  <div className="deploy-result-summary">
+                    <div className="deploy-result-summary-head">
+                      <div className="deploy-result-label">{t('fileViewer.deployResultLabel')}</div>
+                      <div className={`deploy-result-badge ${deployResultState(activeDeployment?.status)}`}>
+                        {statusLabelFor(deployResultState(activeDeployment?.status))}
+                      </div>
+                    </div>
+                    {activeDeployment?.statusMessage ? (
+                      <p className="deploy-result-message">{activeDeployment.statusMessage}</p>
                     ) : null}
-                    <button
-                      type="button"
-                      className="viewer-action"
-                      onClick={() => {
-                        void copyDeployLink(activeDeployedUrl);
-                      }}
-                    >
-                      <Icon name="copy" size={14} />
-                      <span>{copyDeployLabel}</span>
-                      </button>
-                      <a
-                        className={`ghost-link ${activeDeploymentProtected ? 'disabled' : ''}`}
-                        href={activeDeploymentProtected ? undefined : activeDeployedUrl}
-                        target="_blank"
-                        rel="noreferrer noopener"
-                        aria-disabled={activeDeploymentProtected}
-                      >
-                        <Icon name="upload" size={14} />
-                        {t('fileViewer.open')}
-                    </a>
+                    <div className="deploy-result-links">
+                      {deployResultCards.map((card) => {
+                        const state = deployResultState(card.status);
+                        const canRetry = state === 'delayed' || state === 'protected';
+                        const isDisabled = state === 'protected' || state === 'failed';
+                        return (
+                          <div key={card.id} className={`deploy-result-link ${state}`}>
+                            <div className="deploy-result-link-main">
+                              <div className="deploy-result-link-head">
+                                <span className="deploy-result-link-label">{card.label}</span>
+                                <span className={`deploy-result-link-state ${state}`}>{statusLabelFor(state)}</span>
+                              </div>
+                              {card.message ? (
+                                <p className="deploy-result-link-message">{card.message}</p>
+                              ) : null}
+                              <a
+                                className="deploy-result-url"
+                                href={card.url}
+                                target="_blank"
+                                rel="noreferrer noopener"
+                              >
+                                {card.url}
+                              </a>
+                            </div>
+                            <div className="deploy-result-actions">
+                              {canRetry ? (
+                                <button
+                                  type="button"
+                                  className="viewer-action"
+                                  disabled={deployPhase === 'preparing-link'}
+                                  onClick={() => {
+                                    void retryDeploymentLink();
+                                  }}
+                                >
+                                  {deployPhase === 'preparing-link'
+                                    ? t('fileViewer.preparingPublicLink')
+                                    : t('fileViewer.retryLink')}
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                className="viewer-action"
+                                onClick={() => {
+                                  void copyDeployLink(card.url);
+                                }}
+                              >
+                                <Icon name="copy" size={14} />
+                                <span>{copyDeployLabel(card.url)}</span>
+                              </button>
+                              <a
+                                className={`ghost-link ${isDisabled ? 'disabled' : ''}`}
+                                href={isDisabled ? undefined : card.url}
+                                target="_blank"
+                                rel="noreferrer noopener"
+                                aria-disabled={isDisabled}
+                              >
+                                <Icon name="upload" size={14} />
+                                {t('fileViewer.open')}
+                              </a>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
               ) : null}
