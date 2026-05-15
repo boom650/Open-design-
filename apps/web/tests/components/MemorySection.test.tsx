@@ -518,7 +518,7 @@ describe('MemorySection', () => {
     fireEvent.click(within(card).getByTitle('Preview'));
 
     await screen.findByText('Keep memory actions clear');
-    const closeIconPaths = card.querySelectorAll('path[d="M18 6 6 18"]');
+    const closeIconPaths = card.querySelectorAll('path[d="M20 4 4 20"]');
 
     expect(closeIconPaths).toHaveLength(1);
   });
