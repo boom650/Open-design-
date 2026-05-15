@@ -5,6 +5,7 @@ import {
   useState,
   type DragEvent as ReactDragEvent,
 } from 'react';
+import type { TrackingProjectKind } from '@open-design/contracts/analytics';
 import { useT } from '../i18n';
 import { isMacPlatform } from '../utils/platform';
 import {
@@ -27,17 +28,26 @@ import {
   type ProjectFile,
 } from '../types';
 import { DesignFilesPanel } from './DesignFilesPanel';
+import type { PluginFolderAgentAction } from './design-files/pluginFolderActions';
 import { FileViewer, LiveArtifactViewer } from './FileViewer';
 import { Icon } from './Icon';
 import { LiveArtifactBadges } from './LiveArtifactBadges';
 import { PasteTextDialog } from './PasteTextDialog';
 import { QuickSwitcher } from './QuickSwitcher';
-import { SketchEditor, type SketchDocument, type SketchItem } from './SketchEditor';
+import { SketchEditor } from './SketchEditor';
+import {
+  buildSketchDocument,
+  isSketchJsonFileName,
+  parseSketchWorkspaceDocument,
+  type SketchItem,
+} from './sketch-model';
 
 interface Props {
   projectId: string;
+  projectKind: TrackingProjectKind;
   files: ProjectFile[];
   liveArtifacts: LiveArtifactSummary[];
+  filesRefreshKey?: number;
   onRefreshFiles: () => Promise<void> | void;
   isDeck: boolean;
   onExportAsPptx?: ((fileName: string) => void) | undefined;
@@ -52,11 +62,18 @@ interface Props {
   onSavePreviewComment?: (target: PreviewCommentTarget, note: string, attachAfterSave: boolean) => Promise<PreviewComment | null>;
   onRemovePreviewComment?: (commentId: string) => Promise<void>;
   onSendBoardCommentAttachments?: (attachments: ChatCommentAttachment[]) => Promise<void> | void;
+  onPluginFolderAgentAction?: (
+    relativePath: string,
+    action: PluginFolderAgentAction,
+  ) => Promise<void> | void;
   focusMode?: boolean;
   onFocusModeChange?: (next: boolean) => void;
 }
 
 interface SketchState {
+  version: number;
+  rawItems: unknown[];
+  discardRawItemsOnSave: boolean;
   items: SketchItem[];
   dirty: boolean;
   persisted: boolean;
@@ -69,8 +86,10 @@ type TabDropEdge = 'before' | 'after';
 
 export function FileWorkspace({
   projectId,
+  projectKind,
   files,
   liveArtifacts,
+  filesRefreshKey = 0,
   onRefreshFiles,
   isDeck,
   onExportAsPptx,
@@ -83,6 +102,7 @@ export function FileWorkspace({
   onSavePreviewComment,
   onRemovePreviewComment,
   onSendBoardCommentAttachments,
+  onPluginFolderAgentAction,
   focusMode = false,
   onFocusModeChange,
 }: Props) {
@@ -449,7 +469,16 @@ export function FileWorkspace({
     const name = `sketch-${stamp}.sketch.json`;
     setSketches((curr) => ({
       ...curr,
-      [name]: { items: [], dirty: false, persisted: false, loaded: true, saving: false },
+      [name]: {
+        version: 1,
+        rawItems: [],
+        discardRawItemsOnSave: false,
+        items: [],
+        dirty: false,
+        persisted: false,
+        loaded: true,
+        saving: false,
+      },
     }));
     activatePending(name);
   }
@@ -463,11 +492,14 @@ export function FileWorkspace({
     let cancelled = false;
     void fetchProjectFileText(projectId, activeTab).then((text) => {
       if (cancelled) return;
-      const items = parseSketchDocument(text);
+      const doc = parseSketchWorkspaceDocument(text);
       setSketches((curr) => ({
         ...curr,
         [activeTab]: {
-          items,
+          version: doc.version,
+          rawItems: doc.rawItems,
+          discardRawItemsOnSave: false,
+          items: doc.items,
           dirty: false,
           persisted: true,
           loaded: true,
@@ -484,9 +516,35 @@ export function FileWorkspace({
     setSketches((curr) => ({
       ...curr,
       [name]: {
-        ...(curr[name] ?? { persisted: false, loaded: true, saving: false }),
+        ...(curr[name] ?? {
+          version: 1,
+          rawItems: [],
+          discardRawItemsOnSave: false,
+          persisted: false,
+          loaded: true,
+          saving: false,
+        }),
         items,
         dirty: true,
+      } as SketchState,
+    }));
+  }
+
+  function clearSketch(name: string) {
+    setSketches((curr) => ({
+      ...curr,
+      [name]: {
+        ...(curr[name] ?? {
+          version: 1,
+          rawItems: [],
+          discardRawItemsOnSave: false,
+          persisted: false,
+          loaded: true,
+          saving: false,
+        }),
+        items: [],
+        dirty: true,
+        discardRawItemsOnSave: true,
       } as SketchState,
     }));
   }
@@ -495,12 +553,24 @@ export function FileWorkspace({
     const entry = sketches[name];
     if (!entry) return;
     setSketches((curr) => ({ ...curr, [name]: { ...curr[name]!, saving: true } }));
-    const doc: SketchDocument = { version: 1, items: entry.items };
+    const doc = buildSketchDocument(
+      entry.version,
+      entry.discardRawItemsOnSave ? [] : entry.rawItems,
+      entry.items,
+    );
     const file = await writeProjectTextFile(projectId, name, JSON.stringify(doc, null, 2));
     if (file) {
       setSketches((curr) => ({
         ...curr,
-        [name]: { ...curr[name]!, dirty: false, persisted: true, saving: false },
+        [name]: {
+          ...curr[name]!,
+          version: doc.version,
+          rawItems: doc.items.slice(),
+          discardRawItemsOnSave: false,
+          dirty: false,
+          persisted: true,
+          saving: false,
+        },
       }));
       // Promote the previously-pending sketch into the persisted tab list.
       onTabsStateChange({
@@ -696,13 +766,18 @@ export function FileWorkspace({
             onNewSketch={startNewSketch}
             uploadError={uploadError}
             onClearUploadError={() => setUploadError(null)}
+            onPluginFolderAgentAction={onPluginFolderAgentAction}
           />
         ) : isActiveSketch && activeSketch && activeFile ? (
           activeSketch.loaded ? (
             <SketchEditor
               fileName={activeFile.name}
               items={activeSketch.items}
+              hasPreservedRawItems={
+                !activeSketch.discardRawItemsOnSave && activeSketch.rawItems.length > activeSketch.items.length
+              }
               onItemsChange={(items) => setSketchItems(activeFile.name, items)}
+              onClear={() => clearSketch(activeFile.name)}
               onSave={() => saveSketch(activeFile.name)}
               saving={activeSketch.saving}
               dirty={activeSketch.dirty || !activeSketch.persisted}
@@ -721,7 +796,9 @@ export function FileWorkspace({
         ) : activeFile ? (
           <FileViewer
             projectId={projectId}
+            projectKind={projectKind}
             file={activeFile}
+            filesRefreshKey={filesRefreshKey}
             isDeck={isDeck}
             onExportAsPptx={onExportAsPptx}
             streaming={streaming}
@@ -929,7 +1006,7 @@ function kindIconName(
 }
 
 function isSketchName(name: string): boolean {
-  return name.endsWith('.sketch.json');
+  return isSketchJsonFileName(name);
 }
 
 function sameFileName(a: string, b: string): boolean {
@@ -943,14 +1020,4 @@ function isLiveArtifactImplementationPath(name: string): boolean {
   // particular, keep implementation-only snapshot and tile files hidden even
   // if a generic project-files endpoint returns them in older daemon builds.
   return true;
-}
-
-function parseSketchDocument(text: string | null): SketchItem[] {
-  if (!text) return [];
-  try {
-    const parsed = JSON.parse(text) as SketchDocument | { items?: SketchItem[] };
-    return Array.isArray(parsed.items) ? parsed.items : [];
-  } catch {
-    return [];
-  }
 }

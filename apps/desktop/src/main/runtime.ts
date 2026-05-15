@@ -432,26 +432,32 @@ const MAC_WINDOW_CHROME =
   process.platform === "darwin"
     ? ({
         titleBarStyle: "hiddenInset" as const,
-        trafficLightPosition: { x: 14, y: 12 },
+        trafficLightPosition: { x: 12, y: 10 },
       })
     : {};
 
 const MAC_WINDOW_CHROME_CSS = `
   .app-chrome-header {
-    --app-chrome-traffic-space: 56px !important;
+    --app-chrome-traffic-space: 64px !important;
+    --app-chrome-traffic-margin: 4px !important;
     -webkit-app-region: drag;
   }
   .app-chrome-traffic-space {
-    flex: 0 0 56px !important;
-    width: 56px !important;
+    flex: 0 0 64px !important;
+    width: 64px !important;
   }
   .app-chrome-header button,
+  .app-chrome-header a,
   .app-chrome-header [role="button"],
   .app-chrome-header [contenteditable],
   .app-chrome-actions,
   .app-chrome-actions *,
   .avatar-popover,
-  .avatar-popover * {
+  .avatar-popover *,
+  .inline-switcher__popover,
+  .inline-switcher__popover *,
+  .workspace-tabs-popover,
+  .workspace-tabs-popover * {
     -webkit-app-region: no-drag;
   }
   .app-chrome-drag {
@@ -473,7 +479,10 @@ const MAC_WINDOW_CHROME_CSS = `
   .prompt-template-lightbox-backdrop * {
     -webkit-app-region: no-drag;
   }
-  .entry-brand,
+  .entry-brand {
+    -webkit-app-region: drag;
+    padding-top: 32px !important;
+  }
   .entry-header {
     -webkit-app-region: drag;
   }
@@ -490,8 +499,12 @@ const MAC_WINDOW_CHROME_CSS = `
   .share-menu-popover,
   .share-menu-popover *,
   .entry-side-resizer,
+  .inline-switcher__popover,
+  .inline-switcher__popover *,
   .avatar-popover,
-  .avatar-popover * {
+  .avatar-popover *,
+  .workspace-tabs-popover,
+  .workspace-tabs-popover * {
     -webkit-app-region: no-drag;
   }
 `;
@@ -625,6 +638,58 @@ function ensureWindowVisible(window: BrowserWindow): void {
   if (window.isMinimized()) window.restore();
   if (!window.isVisible()) window.show();
   window.focus();
+}
+
+/**
+ * Surface of {@link BrowserWindow} consumed by
+ * {@link hideWindowExitingFullscreen} — declared structurally so the
+ * helper can be exercised with a plain mock in unit tests without
+ * standing up an actual Electron window.
+ *
+ * `isEnteringFullscreen` covers the Electron-asynchronous gap between
+ * the renderer asking for fullscreen and the OS confirming via
+ * 'enter-full-screen': the caller is expected to track this from the
+ * window's enter/leave listeners (see the close handler in
+ * {@link configureWindow}) and surface it here.
+ */
+export type WindowFullscreenSurface = {
+  hide: () => void;
+  isFullScreen: () => boolean;
+  isSimpleFullScreen: () => boolean;
+  isEnteringFullscreen: () => boolean;
+  setFullScreen: (flag: boolean) => void;
+  setSimpleFullScreen: (flag: boolean) => void;
+  once: (event: 'enter-full-screen' | 'leave-full-screen', listener: () => void) => unknown;
+};
+
+/**
+ * Hide the window, first leaving any active fullscreen so macOS doesn't
+ * orphan the fullscreen Space as a black screen. The hide is deferred
+ * until 'leave-full-screen' fires; if the Space transition is still
+ * flipping in (`isEnteringFullscreen`), defer further until
+ * 'enter-full-screen' settles before starting the exit. Plain hides
+ * race the OS Space teardown and leave the user staring at a black
+ * desktop until they switch Spaces by hand.
+ */
+export function hideWindowExitingFullscreen(window: WindowFullscreenSurface): void {
+  if (window.isSimpleFullScreen()) {
+    window.once('leave-full-screen', () => window.hide());
+    window.setSimpleFullScreen(false);
+    return;
+  }
+  if (window.isFullScreen()) {
+    window.once('leave-full-screen', () => window.hide());
+    window.setFullScreen(false);
+    return;
+  }
+  if (window.isEnteringFullscreen()) {
+    window.once('enter-full-screen', () => {
+      window.once('leave-full-screen', () => window.hide());
+      window.setFullScreen(false);
+    });
+    return;
+  }
+  window.hide();
 }
 
 // PPTX is rendered by the agent into the project folder and reaches the
@@ -867,11 +932,43 @@ export async function createDesktopRuntime(options: DesktopRuntimeOptions): Prom
   });
 
   if (process.platform === "darwin") {
+    // Track the in-flight fullscreen-enter window so the close handler can
+    // tell mid-transition apart from "definitely not fullscreen". HTML
+    // requestFullscreen() emits enter-html-full-screen on webContents
+    // before the OS Space transition completes; the BrowserWindow
+    // enter-full-screen event fires once the OS confirms.
+    let enteringFullscreen = false;
+    window.webContents.on("enter-html-full-screen", () => {
+      enteringFullscreen = true;
+    });
+    window.webContents.on("leave-html-full-screen", () => {
+      enteringFullscreen = false;
+    });
+    window.on("enter-full-screen", () => {
+      enteringFullscreen = false;
+    });
+    window.on("leave-full-screen", () => {
+      enteringFullscreen = false;
+    });
     window.on("close", (event) => {
-      if (!stopped) {
-        event.preventDefault();
-        window.hide();
-      }
+      if (stopped) return;
+      event.preventDefault();
+      hideWindowExitingFullscreen({
+        hide: () => window.hide(),
+        isFullScreen: () => window.isFullScreen(),
+        isSimpleFullScreen: () => window.isSimpleFullScreen(),
+        isEnteringFullscreen: () => enteringFullscreen,
+        setFullScreen: (flag) => window.setFullScreen(flag),
+        setSimpleFullScreen: (flag) => window.setSimpleFullScreen(flag),
+        // BrowserWindow.once is heavily overloaded; both event names are
+        // valid (BrowserWindow emits enter-full-screen and
+        // leave-full-screen on macOS) but TypeScript can't pick a single
+        // overload for the union, so narrow at the call site.
+        once: (event, listener) =>
+          event === 'enter-full-screen'
+            ? window.once('enter-full-screen', listener)
+            : window.once('leave-full-screen', listener),
+      });
     });
   }
 
