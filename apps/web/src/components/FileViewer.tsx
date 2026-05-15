@@ -4045,7 +4045,7 @@ function HtmlViewer({
     paletteActive: palettePopoverOpen || selectedPalette !== null,
     drawMode: drawOverlayOpen,
     forceInline: forceInline || needsSandboxShim,
-  });
+  }) && !(source && source.includes('{{PROJECT_ID}}'));
   const basePreviewSrcUrl = useMemo(
     () => `${projectRawUrl(projectId, file.name)}?v=${Math.round(file.mtime)}&r=${reloadKey}`,
     [projectId, file.name, file.mtime, reloadKey],
@@ -4090,6 +4090,7 @@ function HtmlViewer({
       commentBridge: (boardMode && !manualEditMode) || drawClickSelectionMode,
       inspectBridge: inspectMode,
       editBridge: manualEditMode,
+      projectId,
       paletteBridge: true,
       initialPalette: selectedPalette,
     }) : ''),

@@ -28,6 +28,7 @@ export type SrcdocOptions = {
   commentBridge?: boolean;
   inspectBridge?: boolean;
   editBridge?: boolean;
+  projectId?: string;
   paletteBridge?: boolean;
   initialPalette?: string | null;
 };
@@ -48,7 +49,8 @@ export function buildSrcdoc(
   </head>
   <body>${html}</body>
 </html>`;
-  const withSourcePaths = options.editBridge ? annotateManualEditSourcePaths(wrapped) : wrapped;
+  const withProjectId = options.projectId ? replaceProjectIdPlaceholder(wrapped, options.projectId) : wrapped;
+  const withSourcePaths = options.editBridge ? annotateManualEditSourcePaths(withProjectId) : withProjectId;
   const withBase = options.baseHref ? injectBaseHref(withSourcePaths, options.baseHref) : withSourcePaths;
   const withShim = injectSandboxShim(withBase);
   const withDeck = options.deck ? injectDeckBridge(withShim, options.initialSlideIndex) : withShim;
@@ -301,6 +303,10 @@ function injectPaletteBridge(
   else boot();
 })();</script>`;
   return injectBeforeBodyEnd(doc, script);
+}
+
+function replaceProjectIdPlaceholder(doc: string, projectId: string): string {
+  return doc.replace(/\{\{PROJECT_ID\}\}/g, projectId);
 }
 
 function annotateManualEditSourcePaths(doc: string): string {
