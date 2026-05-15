@@ -2140,7 +2140,54 @@ export interface StartServerOptions {
 const DEFAULT_CHAT_RUN_INACTIVITY_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_CHAT_RUN_INACTIVITY_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 
-function resolveChatRunInactivityTimeoutMs() {
+/**
+ * The single env key this loader is allowed to import from a local `.env`.
+ *
+ * Why this is a one-key allowlist rather than an `OD_`-prefix filter: other
+ * `OD_*` reads in this file happen at function-signature default time (for
+ * example `startServer({ host = process.env.OD_BIND_HOST || '127.0.0.1' })`),
+ * which is evaluated before `await ensureDotenvLoaded()` runs. Honoring more
+ * `OD_*` keys here would silently support some of them while ignoring others,
+ * producing an inconsistent `.env` contract. The scope is deliberately the
+ * single key this PR is shipping; extending the contract later means moving
+ * the corresponding early-default reads behind `ensureDotenvLoaded` and
+ * adding coverage in `dotenv-startup.test.ts`.
+ */
+export const DOTENV_LOADABLE_KEYS = ['OD_CHAT_RUN_INACTIVITY_TIMEOUT_MS'] as const;
+
+/**
+ * Pure helper: copy the allowlisted keys from a parsed `.env` object into
+ * `process.env`, skipping keys that are already defined so a real environment
+ * value continues to win over the `.env` fallback. Exported so the test
+ * suite can drive the production code path directly instead of re-stating
+ * the filter logic in a child script.
+ */
+export function applyOdEnvFromParsed(parsed: Record<string, string>): void {
+  for (const key of DOTENV_LOADABLE_KEYS) {
+    const value = parsed[key];
+    if (typeof value !== 'string') continue;
+    if (Object.prototype.hasOwnProperty.call(process.env, key)) continue;
+    process.env[key] = value;
+  }
+}
+
+export let dotenvLoaded = false;
+export async function ensureDotenvLoaded() {
+  if (dotenvLoaded) return;
+  dotenvLoaded = true;
+  try {
+    const dotenvPath = path.resolve(process.cwd(), '.env');
+    const { readFileSync } = await import('node:fs');
+    const { parse } = await import('dotenv');
+    // Parse without mutating process.env, then apply via the same helper
+    // the tests exercise so prod and coverage stay in lockstep. The
+    // narrow-allowlist rationale lives on `DOTENV_LOADABLE_KEYS` above.
+    const contents = readFileSync(dotenvPath, 'utf8');
+    applyOdEnvFromParsed(parse(contents));
+  } catch { /* dotenv not installed, .env missing, or unreadable */ }
+}
+
+export function resolveChatRunInactivityTimeoutMs() {
   const raw = Number(process.env.OD_CHAT_RUN_INACTIVITY_TIMEOUT_MS);
   // This watchdog observes child stdout/stderr/SSE activity, not real CPU or
   // filesystem progress. Keep the default long enough for agents that spend
@@ -2177,6 +2224,9 @@ export async function startServer({
 }: StartServerOptions = {}) {
   let resolvedPort = port;
   let daemonShuttingDown = false;
+  await ensureDotenvLoaded();
+  const inactivityTimeoutMs = resolveChatRunInactivityTimeoutMs();
+  console.log(`[od] agent inactivity timeout: ${inactivityTimeoutMs}ms (${Math.round(inactivityTimeoutMs / 1000)}s)`);
   const extraAllowedOrigins = configuredAllowedOrigins();
   const app = express();
   app.use(express.json({ limit: '4mb' }));
