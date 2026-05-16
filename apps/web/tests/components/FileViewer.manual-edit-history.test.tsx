@@ -152,7 +152,25 @@ describe('FileViewer manual edit history regressions', () => {
     expect(savedSources[2]).not.toContain('rgb(239, 68, 68)');
   });
 
-  it('refreshes the manual edit canvas after non-style source patches', async () => {
+  it.each([
+    {
+      name: 'set-outer-html',
+      patch: {
+        id: 'hero',
+        kind: 'set-outer-html' as const,
+        html: '<h1 data-od-id="hero">Updated hero</h1>',
+      },
+      expected: 'Updated hero',
+    },
+    {
+      name: 'set-full-source',
+      patch: {
+        kind: 'set-full-source' as const,
+        source: '<!doctype html><html><body><h1 data-od-id="hero">Updated source</h1></body></html>',
+      },
+      expected: 'Updated source',
+    },
+  ])('refreshes the manual edit canvas after $name source patches', async ({ patch, expected }) => {
     const initialSource = '<!doctype html><html><body><h1 data-od-id="hero">Hero</h1></body></html>';
     const savedSources: string[] = [];
     const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -189,14 +207,11 @@ describe('FileViewer manual edit history regressions', () => {
     await waitFor(() => expect((document.querySelector('iframe') as HTMLIFrameElement | null)?.srcdoc).toContain('Hero'));
 
     act(() => {
-      panelState.props?.onApplyPatch(
-        { id: 'hero', kind: 'set-text', value: 'Updated hero' },
-        'Content: Hero',
-      );
+      panelState.props?.onApplyPatch(patch, 'Content: Hero');
     });
 
     await waitFor(() => expect(savedSources).toHaveLength(1));
-    await waitFor(() => expect((document.querySelector('iframe') as HTMLIFrameElement | null)?.srcdoc).toContain('Updated hero'));
+    await waitFor(() => expect((document.querySelector('iframe') as HTMLIFrameElement | null)?.srcdoc).toContain(expected));
   });
 });
 

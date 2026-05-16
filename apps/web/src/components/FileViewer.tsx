@@ -4705,6 +4705,7 @@ function HtmlViewer({
       setInlinedSource(null);
       if (patch.kind !== 'set-style') {
         setManualEditFrozenSource(result.source);
+        setManualEditTargets([]);
       }
       setManualEditHistory((current) => [entry, ...current]);
       setManualEditUndone([]);
