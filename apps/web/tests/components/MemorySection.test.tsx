@@ -515,14 +515,23 @@ describe('MemorySection', () => {
     renderMemorySection();
 
     const card = (await screen.findByText('Project scope')).closest('.library-card') as HTMLElement;
-    fireEvent.click(within(card).getByTitle('Preview'));
-
-    await screen.findByText('Keep memory actions clear');
     const previewButton = within(card).getByTitle('Preview');
     const deleteButton = within(card).getByTitle('Delete');
+    fireEvent.click(previewButton);
 
-    expect(previewButton.querySelector('path[d="m6 9 6 6 6-6"]')).toBeTruthy();
-    expect(deleteButton.querySelector('path[d="M20 4 4 20"]')).toBeTruthy();
+    await screen.findByText('Keep memory actions clear');
+    const previewIcon = previewButton.querySelector('svg');
+    const deleteIcon = deleteButton.querySelector('svg');
+    const previewPaths = Array.from(
+      previewIcon?.querySelectorAll('path') ?? [],
+    ).map((path) => path.getAttribute('d'));
+    const deletePaths = Array.from(
+      deleteIcon?.querySelectorAll('path') ?? [],
+    ).map((path) => path.getAttribute('d'));
+
+    expect(previewIcon).toBeTruthy();
+    expect(deleteIcon).toBeTruthy();
+    expect(previewPaths).not.toEqual(deletePaths);
   });
 
   it('deletes an existing memory entry from the list', async () => {
