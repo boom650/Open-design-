@@ -518,9 +518,11 @@ describe('MemorySection', () => {
     fireEvent.click(within(card).getByTitle('Preview'));
 
     await screen.findByText('Keep memory actions clear');
-    const closeIconPaths = card.querySelectorAll('path[d="M18 6 6 18"]');
+    const previewButton = within(card).getByTitle('Preview');
+    const deleteButton = within(card).getByTitle('Delete');
 
-    expect(closeIconPaths).toHaveLength(1);
+    expect(previewButton.querySelector('path[d="m6 9 6 6 6-6"]')).toBeTruthy();
+    expect(deleteButton.querySelector('path[d="M20 4 4 20"]')).toBeTruthy();
   });
 
   it('deletes an existing memory entry from the list', async () => {
