@@ -19,6 +19,7 @@ const TRUNCATED_FINISH_REASONS = new Set([
   'MAX_TOKENS',
 ]);
 
+const PREFILL_CONTINUATION_PROTOCOLS = new Set<ApiProtocol>(['anthropic']);
 const MAX_TRUNCATION_CONTINUATIONS = 8;
 
 export async function streamProxyEndpoint(
@@ -55,6 +56,11 @@ export async function streamProxyEndpoint(
 
       if (result.kind === 'aborted' || result.kind === 'error') return;
       if (!isTruncatedFinishReason(result.finishReason)) {
+        handlers.onDone(acc);
+        return;
+      }
+
+      if (!canContinueWithAssistantPrefill(cfg.apiProtocol)) {
         handlers.onDone(acc);
         return;
       }
@@ -181,6 +187,10 @@ function finishReasonFromEndPayload(data: Record<string, unknown>): string | nul
 
 function isTruncatedFinishReason(reason: string | null): boolean {
   return reason !== null && TRUNCATED_FINISH_REASONS.has(reason);
+}
+
+function canContinueWithAssistantPrefill(protocol?: ApiProtocol): boolean {
+  return protocol !== undefined && PREFILL_CONTINUATION_PROTOCOLS.has(protocol);
 }
 
 function toProxyChatMessage(message: ChatMessage): ProxyChatMessage {
