@@ -14,6 +14,7 @@ import { kiroAgentDef } from './defs/kiro.js';
 import { kiloAgentDef } from './defs/kilo.js';
 import { vibeAgentDef } from './defs/vibe.js';
 import { deepseekAgentDef } from './defs/deepseek.js';
+import { aiderAgentDef } from './defs/aider.js';
 import type { RuntimeAgentDef } from './types.js';
 
 export const AGENT_DEFS: RuntimeAgentDef[] = [
@@ -33,6 +34,7 @@ export const AGENT_DEFS: RuntimeAgentDef[] = [
   kiloAgentDef,
   vibeAgentDef,
   deepseekAgentDef,
+  aiderAgentDef,
 ];
 
 const ids = new Set();

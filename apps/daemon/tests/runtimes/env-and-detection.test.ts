@@ -126,6 +126,7 @@ test('resolveAgentExecutable supports configured binary overrides for non-Codex 
     ['qoder', 'qodercli', 'QODER_BIN'],
     ['copilot', 'copilot', 'COPILOT_BIN'],
     ['deepseek', 'deepseek', 'DEEPSEEK_BIN'],
+    ['aider', 'aider', 'AIDER_BIN'],
   ];
   const dir = mkdtempSync(join(tmpdir(), 'od-agent-bin-overrides-'));
   try {
