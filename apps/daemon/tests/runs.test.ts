@@ -94,7 +94,36 @@ describe('chat run service shutdown', () => {
   });
 });
 
-function createRuns() {
+describe('chat run service finish hook', () => {
+  it('invokes onFinish with the run and the terminal status', () => {
+    const onFinish = vi.fn();
+    const runs = createRuns({ onFinish });
+    const run = runs.create({ projectId: 'project-1' });
+
+    runs.finish(run, 'succeeded', 0, null);
+
+    expect(onFinish).toHaveBeenCalledTimes(1);
+    expect(onFinish).toHaveBeenCalledWith(run, 'succeeded');
+  });
+
+  it('swallows async onFinish errors so the run still finalizes', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const onFinish = vi.fn(async () => {
+      throw new Error('boom');
+    });
+    const runs = createRuns({ onFinish });
+    const run = runs.create({ projectId: 'project-1' });
+
+    runs.finish(run, 'succeeded', 0, null);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(run.status).toBe('succeeded');
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+});
+
+function createRuns(extra: Record<string, unknown> = {}) {
   return createChatRunService({
     createSseResponse: () => ({
       send: vi.fn(() => true),
@@ -104,6 +133,7 @@ function createRuns() {
     createSseErrorPayload: (code: string, message: string) => ({ error: { code, message } }),
     shutdownGraceMs: 10,
     ttlMs: 60_000,
+    ...extra,
   });
 }
 
