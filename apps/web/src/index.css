@@ -10993,6 +10993,7 @@ button.connector-action.is-loading {
 .comment-preview-layer {
   --comment-side-dock-width: 320px;
   --comment-side-dock-rail-width: 42px;
+  --comment-side-dock-stacked-height: 220px;
 }
 .comment-preview-layer-with-side-dock {
   display: grid;
@@ -11005,10 +11006,18 @@ button.connector-action.is-loading {
   display: grid;
   align-items: stretch;
   justify-content: stretch;
+  padding: 24px;
   overflow: hidden;
+}
+.preview-viewport:not(.preview-viewport-desktop).comment-preview-layer-side-dock-stacked {
+  padding: 8px;
 }
 .comment-preview-layer-with-side-dock.comment-preview-layer-dock-collapsed {
   grid-template-columns: minmax(0, 1fr) var(--comment-side-dock-rail-width);
+}
+.comment-preview-layer-with-side-dock.comment-preview-layer-side-dock-stacked {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) var(--comment-side-dock-stacked-height);
 }
 .comment-preview-canvas {
   position: relative;
@@ -11328,6 +11337,11 @@ button.connector-action.is-loading {
 .comment-side-dock.collapsed {
   width: var(--comment-side-dock-rail-width);
 }
+.comment-preview-layer-side-dock-stacked .comment-side-dock,
+.comment-preview-layer-side-dock-stacked .comment-side-dock.collapsed {
+  width: 100%;
+  height: var(--comment-side-dock-stacked-height);
+}
 .comment-side-panel {
   position: relative;
   width: 320px;
@@ -11340,6 +11354,9 @@ button.connector-action.is-loading {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+.comment-preview-layer-side-dock-stacked .comment-side-panel {
+  width: 100%;
 }
 .comment-side-header {
   display: flex;
