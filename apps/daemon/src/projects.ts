@@ -723,57 +723,6 @@ function parseManifest(raw) {
   return parsePersistedManifest(raw, '');
 }
 
-// Invariant: every renderable file written via writeProjectFile during a
-// run has a `<name>.artifact.json` sidecar. When the caller (e.g. the
-// Continue-style chat path) doesn't pass an `artifactManifest`, the run
-// records (dir, name) and drains the queue at finish('succeeded') by
-// calling this helper for each entry — so reconciliation only ever
-// touches files the run actually wrote, not unrelated files that happened
-// to share an mtime window (which would pollute baseDir / linked-dir
-// projects).
-//
-// Returns true if a sidecar was written, false if a renderable inference
-// wasn't applicable (existing sidecar, missing source, unknown extension).
-export async function materializeInferredArtifactManifest(projectDirPath, name) {
-  const safeName = sanitizePath(name);
-  const inferred = inferLegacyManifest(safeName);
-  if (!inferred) return false;
-  // Route both source and sidecar through the same symlink-safe resolver
-  // writeProjectFile() uses. Without this, an intermediate directory in
-  // a baseDir / linked-dir project could be swapped to a symlink between
-  // the original write and this onFinish reconcile pass, letting the
-  // sidecar write escape the project root even though the originating
-  // write was confined.
-  //
-  // EPATHESCAPE is treated as a skip (return false), not a throw —
-  // onFinish failures finalize the run as 'failed', and a single escaping
-  // sidecar is not a reason to fail the whole run.
-  let filePath;
-  let manifestPath;
-  try {
-    filePath = await resolveSafeReal(projectDirPath, safeName);
-    manifestPath = await resolveSafeReal(projectDirPath, artifactManifestNameFor(safeName));
-  } catch (err) {
-    if (err && err.code === 'EPATHESCAPE') return false;
-    throw err;
-  }
-  try {
-    await stat(filePath);
-  } catch (err) {
-    if (err && err.code === 'ENOENT') return false;
-    throw err;
-  }
-  try {
-    await stat(manifestPath);
-    return false;
-  } catch (err) {
-    if (!err || err.code !== 'ENOENT') throw err;
-  }
-  await mkdir(path.dirname(manifestPath), { recursive: true });
-  await writeFile(manifestPath, JSON.stringify(inferred, null, 2));
-  return true;
-}
-
 export async function deleteProjectFile(projectsRoot, projectId, name, metadata?) {
   const dir = resolveProjectDir(projectsRoot, projectId, metadata);
   const file = await resolveSafeReal(dir, name);

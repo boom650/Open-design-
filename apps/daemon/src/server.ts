@@ -247,7 +247,6 @@ import {
   parseByteRange,
   projectDir,
   readProjectFile,
-  materializeInferredArtifactManifest,
   renameProjectFile,
   removeProjectDir,
   resolveProjectDir,
@@ -3360,20 +3359,7 @@ export async function startServer({
 
   const analyticsService = createAnalyticsService({ dataDir: RUNTIME_DATA_DIR });
   const design = {
-    runs: createChatRunService({
-      createSseResponse,
-      createSseErrorPayload,
-      onFinish: async (run, status) => {
-        if (status !== 'succeeded') return;
-        const pending = Array.isArray(run?.pendingArtifactWrites)
-          ? run.pendingArtifactWrites.splice(0)
-          : [];
-        for (const entry of pending) {
-          if (!entry || typeof entry.dir !== 'string' || typeof entry.name !== 'string') continue;
-          await materializeInferredArtifactManifest(entry.dir, entry.name);
-        }
-      },
-    }),
+    runs: createChatRunService({ createSseResponse, createSseErrorPayload }),
     analytics: analyticsService,
     getAppVersion: () => cachedAppVersion?.version ?? '0.0.0',
     readAnalyticsContext,
@@ -3741,7 +3727,6 @@ export async function startServer({
     projectFiles: projectFileDeps,
     documents: { buildDocumentPreview },
     artifacts: artifactDeps,
-    design,
   });
 
   registerMediaRoutes(app, {

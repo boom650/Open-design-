@@ -4,6 +4,7 @@ import {
   type PluginManifest,
 } from '@open-design/contracts';
 import { createProjectArtifactFile } from './artifact-create.js';
+import { inferLegacyManifest } from './artifact-manifest.js';
 import { ArtifactRegressionError } from './artifact-stub-guard.js';
 import { listDesignSystems } from './design-systems.js';
 import {
@@ -772,7 +773,7 @@ export function registerProjectArtifactRoutes(app: Express, ctx: RegisterProject
 
 }
 
-export interface RegisterProjectFileRoutesDeps extends RouteDeps<'db' | 'http' | 'paths' | 'uploads' | 'node' | 'projectStore' | 'projectFiles' | 'documents' | 'artifacts' | 'design'> {}
+export interface RegisterProjectFileRoutesDeps extends RouteDeps<'db' | 'http' | 'paths' | 'uploads' | 'node' | 'projectStore' | 'projectFiles' | 'documents' | 'artifacts'> {}
 
 export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFileRoutesDeps) {
   const { db } = ctx;
@@ -781,10 +782,9 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
   const { upload } = ctx.uploads;
   const { fs } = ctx.node;
   const { getProject } = ctx.projectStore;
-  const { listFiles, searchProjectFiles, readProjectFile, resolveProjectFilePath, parseByteRange, renameProjectFile, deleteProjectFile, writeProjectFile, sanitizeName, ensureProject, resolveProjectDir } = ctx.projectFiles;
+  const { listFiles, searchProjectFiles, readProjectFile, resolveProjectFilePath, parseByteRange, renameProjectFile, deleteProjectFile, writeProjectFile, sanitizeName, ensureProject } = ctx.projectFiles;
   const { buildDocumentPreview } = ctx.documents;
   const { validateArtifactManifestInput } = ctx.artifacts;
-  const designRuns = ctx.design?.runs ?? null;
 
   // Project files. Each project owns a flat folder under .od/projects/<id>/
   // containing every file the user has uploaded, pasted, sketched, or that
@@ -1015,7 +1015,7 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
           const body = { file: meta };
           return res.json(body);
         }
-        const { name, content, encoding, artifactManifest, artifact, overwrite } = req.body || {};
+        const { name, content, encoding, artifactManifest, artifact, overwrite, inferManifestIfMissing } = req.body || {};
         if (typeof name !== 'string' || typeof content !== 'string') {
           return sendApiError(
             res,
@@ -1038,6 +1038,18 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
             );
           }
         }
+        // Opt-in inline manifest inference. Callers that are writing on
+        // behalf of an agent-driven artifact promote (where the renderer
+        // expects a sidecar) set `inferManifestIfMissing: true` so that a
+        // missing manifest falls back to extension-based inference. UI
+        // manual saves (paste / FileViewer re-save) leave the flag unset
+        // and never produce inferred sidecars — that's what keeps the
+        // generic write route safe for non-artifact files.
+        const effectiveManifest = artifactManifest != null
+          ? artifactManifest
+          : (artifact !== true && inferManifestIfMissing === true
+              ? inferLegacyManifest(name)
+              : null);
         const buf =
           encoding === 'base64'
             ? Buffer.from(content, 'base64')
@@ -1056,31 +1068,11 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
               name,
               buf,
               {
-                artifactManifest,
+                artifactManifest: effectiveManifest,
                 ...(overwrite === false ? { overwrite: false } : {}),
               },
               uploadProject?.metadata,
             );
-        // Record a sidecar-less write so the run's onFinish hook can
-        // materialize an inferred manifest at finish('succeeded') time.
-        // Scoping by the run's own pending list (rather than mtime+scan)
-        // is what keeps reconciliation off unrelated files in a baseDir
-        // / linked-dir project. The run is derived server-side from the
-        // chat-run service's active-by-project map: in-tree callers
-        // (registry.ts:writeProjectTextFile, artifact-create.ts) do not
-        // send a `createdByRunId` field, and a client-supplied id would
-        // not be authoritative anyway.
-        if (
-          artifact !== true
-          && designRuns
-          && (artifactManifest === undefined || artifactManifest === null)
-        ) {
-          const activeRun = designRuns.getActiveByProject(req.params.id);
-          if (activeRun && Array.isArray(activeRun.pendingArtifactWrites)) {
-            const dir = resolveProjectDir(PROJECTS_DIR, req.params.id, uploadProject?.metadata);
-            activeRun.pendingArtifactWrites.push({ dir, name: meta?.name ?? name });
-          }
-        }
         /** @type {import('@open-design/contracts').ProjectFileResponse} */
         const body = { file: meta };
         res.json(body);

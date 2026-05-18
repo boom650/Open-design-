@@ -1227,13 +1227,18 @@ export async function writeProjectTextFile(
   projectId: string,
   name: string,
   content: string,
-  options?: { artifactManifest?: ArtifactManifest },
+  options?: { artifactManifest?: ArtifactManifest; inferManifestIfMissing?: boolean },
 ): Promise<ProjectFile | null> {
   try {
     const resp = await fetch(`/api/projects/${encodeURIComponent(projectId)}/files`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, content, artifactManifest: options?.artifactManifest }),
+      body: JSON.stringify({
+        name,
+        content,
+        artifactManifest: options?.artifactManifest,
+        inferManifestIfMissing: options?.inferManifestIfMissing,
+      }),
     });
     if (!resp.ok) return null;
     const json = (await resp.json()) as { file: ProjectFile };

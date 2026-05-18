@@ -2122,6 +2122,7 @@ export function ProjectView({
             });
       const file = await writeProjectTextFile(project.id, fileName, art.html, {
         artifactManifest: manifest ?? undefined,
+        inferManifestIfMissing: true,
       });
       if (file) {
         setFilesRefresh((n) => n + 1);

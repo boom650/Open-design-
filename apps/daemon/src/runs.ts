@@ -22,16 +22,14 @@ export function createChatRunService({
   maxEvents = 2_000,
   ttlMs = 30 * 60 * 1000,
   shutdownGraceMs = 3_000,
-  onFinish = null,
 }) {
   const runs = new Map();
 
   const create = (meta = {}) => {
     const now = Date.now();
-    const projectId = typeof meta.projectId === 'string' && meta.projectId ? meta.projectId : null;
     const run = {
       id: randomUUID(),
-      projectId,
+      projectId: typeof meta.projectId === 'string' && meta.projectId ? meta.projectId : null,
       conversationId: typeof meta.conversationId === 'string' && meta.conversationId ? meta.conversationId : null,
       assistantMessageId: typeof meta.assistantMessageId === 'string' && meta.assistantMessageId ? meta.assistantMessageId : null,
       clientRequestId: typeof meta.clientRequestId === 'string' && meta.clientRequestId ? meta.clientRequestId : null,
@@ -61,55 +59,12 @@ export function createChatRunService({
       error: null,
       errorCode: null,
       cancelRequested: false,
-      // One-way latch set on entry to finish(), before any async onFinish
-      // hook is awaited. A racing cancel()/shutdownActive() during that
-      // async window must not publish a second terminal event — the run
-      // really did succeed; reconcile-after-success owns the finalize.
-      finishing: false,
-      // Tracks writes made during this run whose caller did NOT supply an
-      // `artifactManifest`. Drained at finish('succeeded'); see the
-      // onFinish hook in server.ts for the materialize loop.
-      pendingArtifactWrites: [],
     };
     runs.set(run.id, run);
     return run;
   };
 
   const get = (id) => runs.get(id) ?? null;
-
-  // Server-side resolution of the run currently owning manifest-less writes
-  // for a project. The project-files route attributes sidecar-less writes
-  // through this lookup because in-tree callers (registry.ts:
-  // writeProjectTextFile, artifact-create.ts) never send a client id.
-  //
-  // Scan at query time instead of maintaining a Map: a queued run B created
-  // mid-execution of a running run A must NOT displace A as the owner, or
-  // A's subsequent writes get queued onto B and A's sidecars never reconcile
-  // at finish. Bias 'running' over 'queued' so the actually-executing run
-  // wins, and break ties by oldest createdAt so a freshly-queued sibling
-  // can't steal ownership from an older queued run either. O(n) over the
-  // in-memory runs map, bounded by ttl-based cleanup; fine for a desktop app.
-  const getActiveByProject = (projectId) => {
-    if (typeof projectId !== 'string' || !projectId) return null;
-    let chosen = null;
-    for (const run of runs.values()) {
-      if (run.projectId !== projectId) continue;
-      if (TERMINAL_RUN_STATUSES.has(run.status)) continue;
-      if (run.finishing) continue;
-      if (!chosen) {
-        chosen = run;
-        continue;
-      }
-      const chosenIsRunning = chosen.status === 'running';
-      const candidateIsRunning = run.status === 'running';
-      if (candidateIsRunning && !chosenIsRunning) {
-        chosen = run;
-      } else if (candidateIsRunning === chosenIsRunning && run.createdAt < chosen.createdAt) {
-        chosen = run;
-      }
-    }
-    return chosen;
-  };
 
   const scheduleCleanup = (run) => {
     setTimeout(() => {
@@ -149,7 +104,8 @@ export function createChatRunService({
     errorCode: run.errorCode ?? null,
   });
 
-  const publishTerminal = (run, status, code, signal) => {
+  const finish = (run, status, code: number | null = null, signal: string | null = null) => {
+    if (TERMINAL_RUN_STATUSES.has(run.status)) return;
     run.status = status;
     run.exitCode = code;
     run.signal = signal;
@@ -160,53 +116,6 @@ export function createChatRunService({
     for (const waiter of run.waiters) waiter(statusBody(run));
     run.waiters.clear();
     scheduleCleanup(run);
-  };
-
-  // Invariant: a run only publishes 'succeeded' once onFinish has resolved.
-  // If onFinish rejects, the run finalizes as 'failed' with the hook's error
-  // surfaced as the run error — this is what prevents a half-finalized
-  // run (file on disk, no sidecar registered) from being observed as
-  // success by SSE subscribers or status-body waiters.
-  //
-  // The `finishing` latch is set BEFORE dispatching the async hook so that
-  // a racing cancel()/shutdownActive() during the await window is a no-op
-  // rather than a second publishTerminal that fights the eventual
-  // onFinish resolution. First call wins; we accept that a cancel
-  // arriving inside the success window loses (the run actually did
-  // succeed; reconcile-after-success is just adding the sidecar).
-  const finish = (run, status, code: number | null = null, signal: string | null = null) => {
-    if (TERMINAL_RUN_STATUSES.has(run.status) || run.finishing) return;
-    run.finishing = true;
-    if (status !== 'succeeded' || typeof onFinish !== 'function') {
-      publishTerminal(run, status, code, signal);
-      return;
-    }
-    const handleHookFailure = (err) => {
-      const message = err && err.message ? String(err.message) : String(err);
-      run.error = message;
-      run.errorCode = 'ARTIFACT_RECONCILE_FAILED';
-      // Mirror fail()'s contract: live SSE subscribers see the concrete
-      // error frame before the terminal `end` event. Without this, a
-      // hook-failure path produced only `end { status: 'failed' }` and
-      // clients had no code/message to surface.
-      emit(run, 'error', createSseErrorPayload('ARTIFACT_RECONCILE_FAILED', message));
-      publishTerminal(run, 'failed', 1, null);
-    };
-    let result;
-    try {
-      result = onFinish(run, status);
-    } catch (err) {
-      handleHookFailure(err);
-      return;
-    }
-    if (result && typeof result.then === 'function') {
-      result.then(
-        () => publishTerminal(run, status, code, signal),
-        (err) => handleHookFailure(err),
-      );
-      return;
-    }
-    publishTerminal(run, status, code, signal);
   };
 
   const fail = (run, code, message, init = {}) => {
@@ -330,7 +239,6 @@ export function createChatRunService({
     create,
     start,
     get,
-    getActiveByProject,
     list,
     stream,
     cancel,
