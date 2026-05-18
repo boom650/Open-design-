@@ -106,20 +106,58 @@ describe('chat run service finish hook', () => {
     expect(onFinish).toHaveBeenCalledWith(run, 'succeeded');
   });
 
-  it('swallows async onFinish errors so the run still finalizes', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  it('publishes succeeded only after onFinish resolves', async () => {
+    let resolveHook: (value?: unknown) => void = () => {};
+    const onFinish = vi.fn(
+      () => new Promise((resolve) => {
+        resolveHook = resolve;
+      }),
+    );
+    const runs = createRuns({ onFinish });
+    const run = runs.create({ projectId: 'project-1' });
+    const wait = runs.wait(run);
+
+    runs.finish(run, 'succeeded', 0, null);
+
+    expect(run.status).toBe('queued');
+    resolveHook();
+    await expect(wait).resolves.toMatchObject({ status: 'succeeded' });
+    expect(run.status).toBe('succeeded');
+  });
+
+  it('downgrades the run to failed when onFinish rejects', async () => {
+    // Finding 3 regression: an artifact-reconcile failure must NOT leave
+    // the run in 'succeeded' state with a missing sidecar.
     const onFinish = vi.fn(async () => {
-      throw new Error('boom');
+      throw new Error('reconcile boom');
     });
     const runs = createRuns({ onFinish });
     const run = runs.create({ projectId: 'project-1' });
+    const wait = runs.wait(run);
 
     runs.finish(run, 'succeeded', 0, null);
-    await new Promise((resolve) => setImmediate(resolve));
 
-    expect(run.status).toBe('succeeded');
-    expect(warn).toHaveBeenCalled();
-    warn.mockRestore();
+    await expect(wait).resolves.toMatchObject({
+      status: 'failed',
+      errorCode: 'ARTIFACT_RECONCILE_FAILED',
+      error: 'reconcile boom',
+    });
+    expect(run.status).toBe('failed');
+    expect(run.events.at(-1)).toMatchObject({
+      event: 'end',
+      data: { status: 'failed' },
+    });
+  });
+
+  it('skips onFinish on non-success terminal statuses', () => {
+    const onFinish = vi.fn();
+    const runs = createRuns({ onFinish });
+    const run = runs.create({ projectId: 'project-1' });
+
+    runs.finish(run, 'failed', 1, null);
+
+    expect(onFinish).not.toHaveBeenCalled();
+    expect(run.status).toBe('failed');
   });
 });
 

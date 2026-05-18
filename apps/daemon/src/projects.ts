@@ -721,43 +721,38 @@ function parseManifest(raw) {
   return parsePersistedManifest(raw, '');
 }
 
-// Safety net: when the Continue path writes a renderable artifact without
-// flowing `artifactManifest`, the UI sees the file but no registered result.
-// Scoped to mtime within the run window so pre-existing files aren't claimed.
-export async function reconcileMissingArtifactManifests(projectDirPath, mtimeWindowStart) {
-  let entries;
+// Invariant: every renderable file written via writeProjectFile during a
+// run has a `<name>.artifact.json` sidecar. When the caller (e.g. the
+// Continue-style chat path) doesn't pass an `artifactManifest`, the run
+// records (dir, name) and drains the queue at finish('succeeded') by
+// calling this helper for each entry — so reconciliation only ever
+// touches files the run actually wrote, not unrelated files that happened
+// to share an mtime window (which would pollute baseDir / linked-dir
+// projects).
+//
+// Returns true if a sidecar was written, false if a renderable inference
+// wasn't applicable (existing sidecar, missing source, unknown extension).
+export async function materializeInferredArtifactManifest(projectDirPath, name) {
+  const safeName = sanitizePath(name);
+  const inferred = inferLegacyManifest(safeName);
+  if (!inferred) return false;
+  const filePath = path.join(projectDirPath, safeName);
   try {
-    entries = await readdir(projectDirPath, { withFileTypes: true });
+    await stat(filePath);
   } catch (err) {
-    if (err && err.code === 'ENOENT') return [];
+    if (err && err.code === 'ENOENT') return false;
     throw err;
   }
-  const reconciled = [];
-  for (const entry of entries) {
-    if (!entry.isFile()) continue;
-    const name = entry.name;
-    if (name.endsWith('.artifact.json')) continue;
-    const inferred = inferLegacyManifest(name);
-    if (!inferred) continue;
-    const filePath = path.join(projectDirPath, name);
-    let info;
-    try {
-      info = await stat(filePath);
-    } catch {
-      continue;
-    }
-    if (info.mtimeMs < mtimeWindowStart) continue;
-    const manifestPath = path.join(projectDirPath, artifactManifestNameFor(name));
-    try {
-      await stat(manifestPath);
-      continue;
-    } catch (err) {
-      if (!err || err.code !== 'ENOENT') throw err;
-    }
-    await writeFile(manifestPath, JSON.stringify(inferred, null, 2));
-    reconciled.push(name);
+  const manifestPath = path.join(projectDirPath, artifactManifestNameFor(safeName));
+  try {
+    await stat(manifestPath);
+    return false;
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
   }
-  return reconciled;
+  await mkdir(path.dirname(manifestPath), { recursive: true });
+  await writeFile(manifestPath, JSON.stringify(inferred, null, 2));
+  return true;
 }
 
 export async function deleteProjectFile(projectsRoot, projectId, name, metadata?) {

@@ -771,7 +771,7 @@ export function registerProjectArtifactRoutes(app: Express, ctx: RegisterProject
 
 }
 
-export interface RegisterProjectFileRoutesDeps extends RouteDeps<'db' | 'http' | 'paths' | 'uploads' | 'node' | 'projectStore' | 'projectFiles' | 'documents' | 'artifacts'> {}
+export interface RegisterProjectFileRoutesDeps extends RouteDeps<'db' | 'http' | 'paths' | 'uploads' | 'node' | 'projectStore' | 'projectFiles' | 'documents' | 'artifacts' | 'design'> {}
 
 export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFileRoutesDeps) {
   const { db } = ctx;
@@ -780,9 +780,10 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
   const { upload } = ctx.uploads;
   const { fs } = ctx.node;
   const { getProject } = ctx.projectStore;
-  const { listFiles, searchProjectFiles, readProjectFile, resolveProjectFilePath, parseByteRange, renameProjectFile, deleteProjectFile, writeProjectFile, sanitizeName, ensureProject } = ctx.projectFiles;
+  const { listFiles, searchProjectFiles, readProjectFile, resolveProjectFilePath, parseByteRange, renameProjectFile, deleteProjectFile, writeProjectFile, sanitizeName, ensureProject, resolveProjectDir } = ctx.projectFiles;
   const { buildDocumentPreview } = ctx.documents;
   const { validateArtifactManifestInput } = ctx.artifacts;
+  const designRuns = ctx.design?.runs ?? null;
 
   // Project files. Each project owns a flat folder under .od/projects/<id>/
   // containing every file the user has uploaded, pasted, sketched, or that
@@ -1013,7 +1014,7 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
           const body = { file: meta };
           return res.json(body);
         }
-        const { name, content, encoding, artifactManifest } = req.body || {};
+        const { name, content, encoding, artifactManifest, createdByRunId } = req.body || {};
         if (typeof name !== 'string' || typeof content !== 'string') {
           return sendApiError(
             res,
@@ -1048,6 +1049,25 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
           { artifactManifest },
           uploadProject?.metadata,
         );
+        // Record a sidecar-less write so the run's onFinish hook can
+        // materialize an inferred manifest at finish('succeeded') time.
+        // Scoping by the run's own pending list (rather than mtime+scan)
+        // is what keeps reconciliation off unrelated files in a baseDir
+        // / linked-dir project.
+        if (
+          designRuns
+          && (artifactManifest === undefined || artifactManifest === null)
+          && typeof createdByRunId === 'string'
+          && createdByRunId.length > 0
+        ) {
+          const run = designRuns.get(createdByRunId);
+          if (run && !designRuns.isTerminal(run.status)) {
+            const dir = resolveProjectDir(PROJECTS_DIR, req.params.id, uploadProject?.metadata);
+            if (Array.isArray(run.pendingArtifactWrites)) {
+              run.pendingArtifactWrites.push({ dir, name: meta?.name ?? name });
+            }
+          }
+        }
         /** @type {import('@open-design/contracts').ProjectFileResponse} */
         const body = { file: meta };
         res.json(body);

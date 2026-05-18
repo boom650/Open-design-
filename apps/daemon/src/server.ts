@@ -245,7 +245,7 @@ import {
   parseByteRange,
   projectDir,
   readProjectFile,
-  reconcileMissingArtifactManifests,
+  materializeInferredArtifactManifest,
   renameProjectFile,
   removeProjectDir,
   resolveProjectDir,
@@ -3363,15 +3363,13 @@ export async function startServer({
       createSseErrorPayload,
       onFinish: async (run, status) => {
         if (status !== 'succeeded') return;
-        const projectId = run?.projectId;
-        if (typeof projectId !== 'string' || !projectId) return;
-        const startedAt = typeof run?.createdAt === 'number' ? run.createdAt : Date.now();
-        const project = getProject(db, projectId);
-        const metadata = project?.metadata && typeof project.metadata === 'string'
-          ? JSON.parse(project.metadata)
-          : project?.metadata ?? undefined;
-        const dir = resolveProjectDir(PROJECTS_DIR, projectId, metadata);
-        await reconcileMissingArtifactManifests(dir, startedAt - 5_000);
+        const pending = Array.isArray(run?.pendingArtifactWrites)
+          ? run.pendingArtifactWrites.splice(0)
+          : [];
+        for (const entry of pending) {
+          if (!entry || typeof entry.dir !== 'string' || typeof entry.name !== 'string') continue;
+          await materializeInferredArtifactManifest(entry.dir, entry.name);
+        }
       },
     }),
     analytics: analyticsService,
@@ -3739,6 +3737,7 @@ export async function startServer({
     projectFiles: projectFileDeps,
     documents: { buildDocumentPreview },
     artifacts: artifactDeps,
+    design,
   });
 
   registerMediaRoutes(app, {

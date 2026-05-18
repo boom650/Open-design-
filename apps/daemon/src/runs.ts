@@ -60,6 +60,10 @@ export function createChatRunService({
       error: null,
       errorCode: null,
       cancelRequested: false,
+      // Tracks writes made during this run whose caller did NOT supply an
+      // `artifactManifest`. Drained at finish('succeeded'); see the
+      // onFinish hook in server.ts for the materialize loop.
+      pendingArtifactWrites: [],
     };
     runs.set(run.id, run);
     return run;
@@ -105,8 +109,7 @@ export function createChatRunService({
     errorCode: run.errorCode ?? null,
   });
 
-  const finish = (run, status, code: number | null = null, signal: string | null = null) => {
-    if (TERMINAL_RUN_STATUSES.has(run.status)) return;
+  const publishTerminal = (run, status, code, signal) => {
     run.status = status;
     run.exitCode = code;
     run.signal = signal;
@@ -117,18 +120,40 @@ export function createChatRunService({
     for (const waiter of run.waiters) waiter(statusBody(run));
     run.waiters.clear();
     scheduleCleanup(run);
-    if (typeof onFinish === 'function') {
-      try {
-        const result = onFinish(run, status);
-        if (result && typeof result.catch === 'function') {
-          result.catch((err) => {
-            console.warn('[runs.finish] onFinish callback failed:', err?.message ?? err);
-          });
-        }
-      } catch (err) {
-        console.warn('[runs.finish] onFinish callback threw:', err?.message ?? err);
-      }
+  };
+
+  // Invariant: a run only publishes 'succeeded' once onFinish has resolved.
+  // If onFinish rejects, the run finalizes as 'failed' with the hook's error
+  // surfaced as the run error — this is what prevents a half-finalized
+  // run (file on disk, no sidecar registered) from being observed as
+  // success by SSE subscribers or status-body waiters.
+  const finish = (run, status, code: number | null = null, signal: string | null = null) => {
+    if (TERMINAL_RUN_STATUSES.has(run.status)) return;
+    if (status !== 'succeeded' || typeof onFinish !== 'function') {
+      publishTerminal(run, status, code, signal);
+      return;
     }
+    const handleHookFailure = (err) => {
+      const message = err && err.message ? String(err.message) : String(err);
+      run.error = message;
+      run.errorCode = 'ARTIFACT_RECONCILE_FAILED';
+      publishTerminal(run, 'failed', 1, null);
+    };
+    let result;
+    try {
+      result = onFinish(run, status);
+    } catch (err) {
+      handleHookFailure(err);
+      return;
+    }
+    if (result && typeof result.then === 'function') {
+      result.then(
+        () => publishTerminal(run, status, code, signal),
+        (err) => handleHookFailure(err),
+      );
+      return;
+    }
+    publishTerminal(run, status, code, signal);
   };
 
   const fail = (run, code, message, init = {}) => {
