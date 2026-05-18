@@ -7,7 +7,15 @@
 // composed with the recent-projects strip and plugins section
 // without owning their data lifecycles.
 
-import { forwardRef, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type {
   ClipboardEvent as ReactClipboardEvent,
   DragEvent as ReactDragEvent,
@@ -288,6 +296,20 @@ export const HomeHero = forwardRef<HTMLTextAreaElement, Props>(function HomeHero
     setPromptScrollTop(inputElementRef.current?.scrollTop ?? 0);
   }, [prompt, promptOverlayParts]);
 
+  // Auto-grow the prompt textarea so the chat box height tracks the
+  // number of lines the user has typed. We never scroll the textarea
+  // internally (CSS sets `overflow: hidden` and `resize: none`), so
+  // the only height source of truth is `scrollHeight`. Resetting to
+  // `auto` before measuring forces the browser to recompute against
+  // the actual content, otherwise shrinking the prompt would leave
+  // the textarea stuck at its previous taller size.
+  useLayoutEffect(() => {
+    const el = inputElementRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+  }, [prompt]);
+
   const setInputRef = useCallback(
     (node: HTMLTextAreaElement | null) => {
       inputElementRef.current = node;
@@ -349,17 +371,19 @@ export const HomeHero = forwardRef<HTMLTextAreaElement, Props>(function HomeHero
 
   return (
     <section className="home-hero" data-testid="home-hero">
-      <div className="home-hero__brand" aria-hidden>
-        <span className="home-hero__brand-mark">
-          <img src="/app-icon.svg" alt="" draggable={false} />
-        </span>
-        <span className="home-hero__brand-name">Open Design</span>
-      </div>
       <h1 className="home-hero__title">What do you want to design?</h1>
       <p className="home-hero__subtitle">
-        Pick a plugin below to load an example query, or just type freely
-        and press <kbd>Enter</kbd>.
+        Pick a type to load an example query, or just type freely and press{' '}
+        <kbd>Enter</kbd>.
       </p>
+
+      <TypeTabBar
+        activeChipId={activeChipId}
+        pendingChipId={pendingChipId}
+        pendingPluginId={pendingPluginId}
+        pluginsLoading={pluginsLoading}
+        onPickChip={onPickChip}
+      />
 
       <div
         className={`home-hero__input-card${dragActive ? ' is-drag-active' : ''}`}
@@ -734,7 +758,7 @@ export const HomeHero = forwardRef<HTMLTextAreaElement, Props>(function HomeHero
               title="Attach files"
               aria-label="Attach files"
             >
-              <Icon name="attach" size={14} />
+              <Icon name="attach" size={18} />
             </button>
             <span className="home-hero__hint">
               <kbd>↵</kbd> to run · <kbd>Shift</kbd>+<kbd>↵</kbd> for new line
@@ -749,7 +773,7 @@ export const HomeHero = forwardRef<HTMLTextAreaElement, Props>(function HomeHero
             title={canSubmit ? 'Run' : 'Type something to run'}
             aria-label="Run"
           >
-            <Icon name="arrow-up" size={18} />
+            <Icon name="arrow-up" size={22} />
           </button>
         </div>
       </div>
@@ -757,18 +781,9 @@ export const HomeHero = forwardRef<HTMLTextAreaElement, Props>(function HomeHero
       <div
         className="home-hero__rail"
         role="toolbar"
-        aria-label="Pick a project category or starter shortcut"
+        aria-label="Pick a starter shortcut"
         data-testid="home-hero-rail"
       >
-        <RailGroup
-          group="create"
-          activeChipId={activeChipId}
-          pendingChipId={pendingChipId}
-          pendingPluginId={pendingPluginId}
-          pluginsLoading={pluginsLoading}
-          onPickChip={onPickChip}
-        />
-        <span className="home-hero__rail-divider" aria-hidden />
         <RailGroup
           group="migrate"
           activeChipId={activeChipId}
@@ -1221,6 +1236,51 @@ function getPluginQueryPreview(plugin: InstalledPluginRecord): string {
         : '';
   const trimmed = value.replace(/\s+/g, ' ').trim();
   return trimmed.length > 96 ? `${trimmed.slice(0, 96)}…` : trimmed;
+}
+
+interface TypeTabBarProps {
+  activeChipId: string | null;
+  pendingChipId: string | null;
+  pendingPluginId: string | null;
+  pluginsLoading: boolean;
+  onPickChip: (chip: HomeHeroChip) => void;
+}
+
+function TypeTabBar({
+  activeChipId,
+  pendingChipId,
+  pendingPluginId,
+  pluginsLoading,
+  onPickChip,
+}: TypeTabBarProps) {
+  const chips = useMemo(() => chipsForGroup('create'), []);
+  return (
+    <div className="home-hero__type-tabs" role="tablist" aria-label="Output type">
+      {chips.map((chip) => {
+        const isActive = activeChipId === chip.id;
+        const isPending = pendingChipId === chip.id;
+        const cls = ['home-hero__type-tab'];
+        if (isActive) cls.push('is-active');
+        if (isPending) cls.push('is-pending');
+        return (
+          <button
+            key={chip.id}
+            type="button"
+            role="tab"
+            className={cls.join(' ')}
+            data-chip-id={chip.id}
+            data-testid={`home-hero-rail-${chip.id}`}
+            onClick={() => onPickChip(chip)}
+            disabled={pluginsLoading || isPending || pendingPluginId !== null}
+            aria-selected={isActive}
+            title={chip.hint ?? chip.label}
+          >
+            <span>{chip.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
 }
 
 interface RailGroupProps {
