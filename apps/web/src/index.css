@@ -6875,15 +6875,9 @@ a.avatar-item:visited {
   font-size: 13px;
 }
 
-.connector-inline-error {
-  margin: 0 0 12px;
-  padding: 10px 12px;
-  border: 1px solid color-mix(in oklab, #ff6b6b 45%, var(--line) 55%);
-  border-radius: 12px;
-  background: color-mix(in oklab, #ff6b6b 10%, var(--panel) 90%);
-  color: color-mix(in oklab, #ff6b6b 70%, var(--fg) 30%);
-  font-size: 13px;
-  line-height: 1.45;
+.connector-authorization-error {
+  max-height: 120px;
+  overflow-y: auto;
 }
 
 .connectors-heading h2 {
@@ -6939,6 +6933,7 @@ a.avatar-item:visited {
   flex-direction: column;
   gap: 12px;
   min-height: 168px;
+  max-height: 240px;
   padding: 16px 16px 14px;
   background: var(--bg-panel);
   border: 1px solid var(--border);
@@ -8139,6 +8134,8 @@ button.connector-action.is-loading {
 }
 .connector-drawer-details-error dd {
   color: var(--red);
+  max-height: 120px;
+  overflow-y: auto;
 }
 .connector-drawer-empty {
   margin: 0;
