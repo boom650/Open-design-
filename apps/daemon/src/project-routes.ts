@@ -1015,7 +1015,7 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
           const body = { file: meta };
           return res.json(body);
         }
-        const { name, content, encoding, artifactManifest, createdByRunId, artifact, overwrite } = req.body || {};
+        const { name, content, encoding, artifactManifest, artifact, overwrite } = req.body || {};
         if (typeof name !== 'string' || typeof content !== 'string') {
           return sendApiError(
             res,
@@ -1065,20 +1065,20 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
         // materialize an inferred manifest at finish('succeeded') time.
         // Scoping by the run's own pending list (rather than mtime+scan)
         // is what keeps reconciliation off unrelated files in a baseDir
-        // / linked-dir project.
+        // / linked-dir project. The run is derived server-side from the
+        // chat-run service's active-by-project map: in-tree callers
+        // (registry.ts:writeProjectTextFile, artifact-create.ts) do not
+        // send a `createdByRunId` field, and a client-supplied id would
+        // not be authoritative anyway.
         if (
           artifact !== true
           && designRuns
           && (artifactManifest === undefined || artifactManifest === null)
-          && typeof createdByRunId === 'string'
-          && createdByRunId.length > 0
         ) {
-          const run = designRuns.get(createdByRunId);
-          if (run && !designRuns.isTerminal(run.status)) {
+          const activeRun = designRuns.getActiveByProject(req.params.id);
+          if (activeRun && Array.isArray(activeRun.pendingArtifactWrites)) {
             const dir = resolveProjectDir(PROJECTS_DIR, req.params.id, uploadProject?.metadata);
-            if (Array.isArray(run.pendingArtifactWrites)) {
-              run.pendingArtifactWrites.push({ dir, name: meta?.name ?? name });
-            }
+            activeRun.pendingArtifactWrites.push({ dir, name: meta?.name ?? name });
           }
         }
         /** @type {import('@open-design/contracts').ProjectFileResponse} */

@@ -25,12 +25,26 @@ export function createChatRunService({
   onFinish = null,
 }) {
   const runs = new Map();
+  // Server-side mapping from projectId -> the run currently considered
+  // active for that project. The project-files route uses this to attribute
+  // sidecar-less writes to a run without trusting a client-supplied id —
+  // the in-tree POST /api/projects/:id/files callers do not send one
+  // (registry.ts:writeProjectTextFile, artifact-create.ts), so the
+  // previous client-driven lookup left `pendingArtifactWrites` empty and
+  // the onFinish reconcile never ran.
+  //
+  // Concurrent runs on the same project are rare in this single-user
+  // desktop product, but possible — we adopt last-wins so the newest
+  // activity owns the next reconcile pass; the prior run keeps any
+  // pending entries it already accumulated.
+  const activeByProject = new Map();
 
   const create = (meta = {}) => {
     const now = Date.now();
+    const projectId = typeof meta.projectId === 'string' && meta.projectId ? meta.projectId : null;
     const run = {
       id: randomUUID(),
-      projectId: typeof meta.projectId === 'string' && meta.projectId ? meta.projectId : null,
+      projectId,
       conversationId: typeof meta.conversationId === 'string' && meta.conversationId ? meta.conversationId : null,
       assistantMessageId: typeof meta.assistantMessageId === 'string' && meta.assistantMessageId ? meta.assistantMessageId : null,
       clientRequestId: typeof meta.clientRequestId === 'string' && meta.clientRequestId ? meta.clientRequestId : null,
@@ -60,16 +74,30 @@ export function createChatRunService({
       error: null,
       errorCode: null,
       cancelRequested: false,
+      // One-way latch set on entry to finish(), before any async onFinish
+      // hook is awaited. A racing cancel()/shutdownActive() during that
+      // async window must not publish a second terminal event — the run
+      // really did succeed; reconcile-after-success owns the finalize.
+      finishing: false,
       // Tracks writes made during this run whose caller did NOT supply an
       // `artifactManifest`. Drained at finish('succeeded'); see the
       // onFinish hook in server.ts for the materialize loop.
       pendingArtifactWrites: [],
     };
     runs.set(run.id, run);
+    if (projectId) activeByProject.set(projectId, run);
     return run;
   };
 
   const get = (id) => runs.get(id) ?? null;
+
+  const getActiveByProject = (projectId) => {
+    if (typeof projectId !== 'string' || !projectId) return null;
+    const run = activeByProject.get(projectId);
+    if (!run) return null;
+    if (TERMINAL_RUN_STATUSES.has(run.status)) return null;
+    return run;
+  };
 
   const scheduleCleanup = (run) => {
     setTimeout(() => {
@@ -114,6 +142,9 @@ export function createChatRunService({
     run.exitCode = code;
     run.signal = signal;
     run.updatedAt = Date.now();
+    if (run.projectId && activeByProject.get(run.projectId) === run) {
+      activeByProject.delete(run.projectId);
+    }
     emit(run, 'end', { code, signal, status });
     for (const sse of run.clients) sse.end();
     run.clients.clear();
@@ -127,8 +158,16 @@ export function createChatRunService({
   // surfaced as the run error — this is what prevents a half-finalized
   // run (file on disk, no sidecar registered) from being observed as
   // success by SSE subscribers or status-body waiters.
+  //
+  // The `finishing` latch is set BEFORE dispatching the async hook so that
+  // a racing cancel()/shutdownActive() during the await window is a no-op
+  // rather than a second publishTerminal that fights the eventual
+  // onFinish resolution. First call wins; we accept that a cancel
+  // arriving inside the success window loses (the run actually did
+  // succeed; reconcile-after-success is just adding the sidecar).
   const finish = (run, status, code: number | null = null, signal: string | null = null) => {
-    if (TERMINAL_RUN_STATUSES.has(run.status)) return;
+    if (TERMINAL_RUN_STATUSES.has(run.status) || run.finishing) return;
+    run.finishing = true;
     if (status !== 'succeeded' || typeof onFinish !== 'function') {
       publishTerminal(run, status, code, signal);
       return;
@@ -137,6 +176,11 @@ export function createChatRunService({
       const message = err && err.message ? String(err.message) : String(err);
       run.error = message;
       run.errorCode = 'ARTIFACT_RECONCILE_FAILED';
+      // Mirror fail()'s contract: live SSE subscribers see the concrete
+      // error frame before the terminal `end` event. Without this, a
+      // hook-failure path produced only `end { status: 'failed' }` and
+      // clients had no code/message to surface.
+      emit(run, 'error', createSseErrorPayload('ARTIFACT_RECONCILE_FAILED', message));
       publishTerminal(run, 'failed', 1, null);
     };
     let result;
@@ -277,6 +321,7 @@ export function createChatRunService({
     create,
     start,
     get,
+    getActiveByProject,
     list,
     stream,
     cancel,

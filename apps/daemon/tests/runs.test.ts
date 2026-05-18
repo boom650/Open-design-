@@ -149,6 +149,31 @@ describe('chat run service finish hook', () => {
     });
   });
 
+  it('emits an SSE error frame with the reconcile code before the terminal end frame', async () => {
+    // Finding 6 regression: hook-failure path used to set run.error and
+    // jump straight to publishTerminal, so live subscribers saw only
+    // `end { status: 'failed' }` with no concrete code/message — every
+    // other failure path goes through fail()->emit('error', ...) first.
+    const onFinish = vi.fn(async () => {
+      throw new Error('reconcile boom');
+    });
+    const runs = createRuns({ onFinish });
+    const run = runs.create({ projectId: 'project-1' });
+    const wait = runs.wait(run);
+
+    runs.finish(run, 'succeeded', 0, null);
+    await wait;
+
+    const errorEvents = (run.events as any[]).filter((r) => r.event === 'error');
+    const endEvents = (run.events as any[]).filter((r) => r.event === 'end');
+    expect(errorEvents).toHaveLength(1);
+    expect(endEvents).toHaveLength(1);
+    expect(errorEvents[0].data).toMatchObject({
+      error: { code: 'ARTIFACT_RECONCILE_FAILED', message: 'reconcile boom' },
+    });
+    expect(errorEvents[0].id).toBeLessThan(endEvents[0].id);
+  });
+
   it('skips onFinish on non-success terminal statuses', () => {
     const onFinish = vi.fn();
     const runs = createRuns({ onFinish });
@@ -158,6 +183,76 @@ describe('chat run service finish hook', () => {
 
     expect(onFinish).not.toHaveBeenCalled();
     expect(run.status).toBe('failed');
+  });
+
+  it('no-ops a cancel that races a pending async onFinish', async () => {
+    // Finding 5 regression: while onFinish is awaited the run is still
+    // non-terminal, so a cancel() that happens during that window could
+    // publish 'canceled' and then the eventual onFinish resolution would
+    // also publish 'succeeded'. The `finishing` latch makes the second
+    // finish() call a no-op so first-wins.
+    let resolveHook: (value?: unknown) => void = () => {};
+    const onFinish = vi.fn(
+      () => new Promise((resolve) => {
+        resolveHook = resolve;
+      }),
+    );
+    const runs = createRuns({ onFinish });
+    const run = runs.create({ projectId: 'project-1' });
+    run.status = 'running';
+    const wait = runs.wait(run);
+
+    runs.finish(run, 'succeeded', 0, null);
+    expect(run.finishing).toBe(true);
+    expect(run.status).toBe('running');
+
+    runs.cancel(run);
+    expect(run.cancelRequested).toBe(true);
+    expect(run.status).toBe('running');
+
+    resolveHook();
+    await expect(wait).resolves.toMatchObject({ status: 'succeeded' });
+    expect(run.status).toBe('succeeded');
+    const endEvents = (run.events as any[]).filter((r) => r.event === 'end');
+    expect(endEvents).toHaveLength(1);
+    expect(endEvents[0].data).toMatchObject({ status: 'succeeded' });
+  });
+});
+
+describe('chat run service active-by-project lookup', () => {
+  it('exposes the active run for a project and clears it on finish', () => {
+    // Finding 4 regression: the project-files route now derives the
+    // owning run server-side because in-tree callers
+    // (registry.ts:writeProjectTextFile, artifact-create.ts) never
+    // sent a `createdByRunId` field — `pendingArtifactWrites` stayed
+    // empty and the reconcile pass never ran.
+    const runs = createRuns();
+    expect(runs.getActiveByProject('project-1')).toBeNull();
+
+    const run = runs.create({ projectId: 'project-1' });
+    expect(runs.getActiveByProject('project-1')).toBe(run);
+
+    runs.finish(run, 'succeeded', 0, null);
+    expect(runs.getActiveByProject('project-1')).toBeNull();
+  });
+
+  it('returns null for runs without a projectId or unknown ids', () => {
+    const runs = createRuns();
+    runs.create({});
+    expect(runs.getActiveByProject('')).toBeNull();
+    expect(runs.getActiveByProject('nope')).toBeNull();
+  });
+
+  it('replaces the active entry with the newest run on the same project', () => {
+    const runs = createRuns();
+    const first = runs.create({ projectId: 'project-1' });
+    const second = runs.create({ projectId: 'project-1' });
+    expect(runs.getActiveByProject('project-1')).toBe(second);
+
+    // Finishing the (now-displaced) first run must not clear the active
+    // entry — the second run is the live one.
+    runs.finish(first, 'succeeded', 0, null);
+    expect(runs.getActiveByProject('project-1')).toBe(second);
   });
 });
 
