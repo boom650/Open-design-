@@ -21,9 +21,11 @@ export function emptyManualEditDraft(source = ''): ManualEditDraft {
 }
 
 export function ManualEditPanel({
+  targets,
   selectedTarget,
   draft,
   error,
+  onSelectTarget,
   onDraftChange,
   onStyleChange,
   onInvalidStyle,
@@ -69,34 +71,60 @@ export function ManualEditPanel({
   };
 
   return (
-    <aside className="manual-edit-right">
-      <section className="manual-edit-modal cc-panel">
-        {targetForInspector ? (
-          <StyleInspector
-            styles={draft.styles}
-            layoutEnabled={targetForInspector.isLayoutContainer}
-            onClearSelection={onClearSelection}
-            onChange={changeTargetStyle}
-          />
-        ) : !targetForInspector ? (
-          <PageInspector
-            enabled={pageStylesEnabled}
-            onStyleChange={(styles) => {
-              const normalized = normalizeManualEditStyles(styles, { layoutEnabled: true });
-              if (!normalized.ok) {
-                onError(normalized.error);
-                onInvalidStyle?.('__body__', Object.keys(styles) as Array<keyof ManualEditStyles>);
-                return;
-              }
-              onError('');
-              onStyleChange?.('__body__', normalized.styles, 'Page styles');
-            }}
-          />
-        ) : null}
-
-        {error ? <div className="manual-edit-error">{error}</div> : null}
+    <>
+      <section className="manual-edit-layers">
+        <div className="manual-edit-panel-head">
+          <h3>Layers</h3>
+          <span>{targets.length}</span>
+        </div>
+        <div className="manual-edit-layer-list">
+          {targets.length > 0 ? targets.map((target) => (
+            <button
+              key={target.id}
+              type="button"
+              className={`manual-edit-layer-row${selectedTarget?.id === target.id ? ' selected' : ''}`}
+              onClick={() => onSelectTarget(target)}
+            >
+              <strong>{target.label}</strong>
+              <span>
+                {target.tagName}
+                {target.isHidden ? ' - Hidden' : ''}
+              </span>
+            </button>
+          )) : (
+            <p className="manual-edit-empty">No editable layers found.</p>
+          )}
+        </div>
       </section>
-    </aside>
+      <aside className="manual-edit-right">
+        <section className="manual-edit-modal cc-panel">
+          {targetForInspector ? (
+            <StyleInspector
+              styles={draft.styles}
+              layoutEnabled={targetForInspector.isLayoutContainer}
+              onClearSelection={onClearSelection}
+              onChange={changeTargetStyle}
+            />
+          ) : !targetForInspector ? (
+            <PageInspector
+              enabled={pageStylesEnabled}
+              onStyleChange={(styles) => {
+                const normalized = normalizeManualEditStyles(styles, { layoutEnabled: true });
+                if (!normalized.ok) {
+                  onError(normalized.error);
+                  onInvalidStyle?.('__body__', Object.keys(styles) as Array<keyof ManualEditStyles>);
+                  return;
+                }
+                onError('');
+                onStyleChange?.('__body__', normalized.styles, 'Page styles');
+              }}
+            />
+          ) : null}
+
+          {error ? <div className="manual-edit-error">{error}</div> : null}
+        </section>
+      </aside>
+    </>
   );
 }
 
