@@ -220,12 +220,12 @@ describe('chat run service finish hook', () => {
 });
 
 describe('chat run service active-by-project lookup', () => {
-  it('exposes the active run for a project and clears it on finish', () => {
-    // Finding 4 regression: the project-files route now derives the
-    // owning run server-side because in-tree callers
-    // (registry.ts:writeProjectTextFile, artifact-create.ts) never
-    // sent a `createdByRunId` field — `pendingArtifactWrites` stayed
-    // empty and the reconcile pass never ran.
+  it('exposes the active run for a project and stops returning it after finish', () => {
+    // Finding 4 regression: the project-files route derives the owning
+    // run server-side because in-tree callers (registry.ts:
+    // writeProjectTextFile, artifact-create.ts) never sent a
+    // `createdByRunId` field — `pendingArtifactWrites` stayed empty and
+    // the reconcile pass never ran.
     const runs = createRuns();
     expect(runs.getActiveByProject('project-1')).toBeNull();
 
@@ -243,16 +243,74 @@ describe('chat run service active-by-project lookup', () => {
     expect(runs.getActiveByProject('nope')).toBeNull();
   });
 
-  it('replaces the active entry with the newest run on the same project', () => {
+  it('prefers the running run over a queued sibling on the same project', () => {
+    // Earlier last-wins behavior promoted whichever run was created most
+    // recently. That broke concurrent runs: a queued B created mid-
+    // execution of running A captured A's later sidecar-less writes,
+    // and A's writes never reconciled at finish.
     const runs = createRuns();
     const first = runs.create({ projectId: 'project-1' });
+    first.status = 'running';
     const second = runs.create({ projectId: 'project-1' });
-    expect(runs.getActiveByProject('project-1')).toBe(second);
+    expect(runs.getActiveByProject('project-1')).toBe(first);
 
-    // Finishing the (now-displaced) first run must not clear the active
-    // entry — the second run is the live one.
     runs.finish(first, 'succeeded', 0, null);
     expect(runs.getActiveByProject('project-1')).toBe(second);
+  });
+
+  it('keeps run A as the active owner when run B is queued mid-execution', async () => {
+    // Finding 8 regression: with the map-based last-wins policy, B
+    // displaced A the moment B was created, so A's manifest-less writes
+    // after that point queued onto B and A's onFinish reconcile saw an
+    // empty pendingArtifactWrites — the original bug, untouched.
+    const runs = createRuns();
+    const runA = runs.create({ projectId: 'project-1' });
+    runA.status = 'running';
+
+    const runB = runs.create({ projectId: 'project-1' });
+    expect(runs.getActiveByProject('project-1')).toBe(runA);
+
+    runs.finish(runA, 'succeeded', 0, null);
+    expect(runs.getActiveByProject('project-1')).toBe(runB);
+
+    runs.finish(runB, 'succeeded', 0, null);
+    expect(runs.getActiveByProject('project-1')).toBeNull();
+  });
+
+  it('skips a run whose succeeded finalize is mid-flight', async () => {
+    // The `finishing` latch is set before the async onFinish hook is
+    // awaited. The run is not yet terminal during that window but it is
+    // no longer eligible to own further writes — the next write must
+    // queue onto the successor run, not the one finalizing.
+    let resolveHook: (value?: unknown) => void = () => {};
+    const onFinish = vi.fn(
+      () => new Promise((resolve) => {
+        resolveHook = resolve;
+      }),
+    );
+    const runs = createRuns({ onFinish });
+    const runA = runs.create({ projectId: 'project-1' });
+    runA.status = 'running';
+    const wait = runs.wait(runA);
+
+    runs.finish(runA, 'succeeded', 0, null);
+    expect(runA.finishing).toBe(true);
+    expect(runA.status).toBe('running');
+
+    const runB = runs.create({ projectId: 'project-1' });
+    expect(runs.getActiveByProject('project-1')).toBe(runB);
+
+    resolveHook();
+    await wait;
+  });
+
+  it('returns a queued run when no running run exists for the project', () => {
+    // Edge case for the prefer-running rule: with no running candidate
+    // the queued run still wins (must not silently return null).
+    const runs = createRuns();
+    const run = runs.create({ projectId: 'project-1' });
+    expect(run.status).toBe('queued');
+    expect(runs.getActiveByProject('project-1')).toBe(run);
   });
 });
 

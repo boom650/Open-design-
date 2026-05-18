@@ -738,14 +738,31 @@ export async function materializeInferredArtifactManifest(projectDirPath, name) 
   const safeName = sanitizePath(name);
   const inferred = inferLegacyManifest(safeName);
   if (!inferred) return false;
-  const filePath = path.join(projectDirPath, safeName);
+  // Route both source and sidecar through the same symlink-safe resolver
+  // writeProjectFile() uses. Without this, an intermediate directory in
+  // a baseDir / linked-dir project could be swapped to a symlink between
+  // the original write and this onFinish reconcile pass, letting the
+  // sidecar write escape the project root even though the originating
+  // write was confined.
+  //
+  // EPATHESCAPE is treated as a skip (return false), not a throw —
+  // onFinish failures finalize the run as 'failed', and a single escaping
+  // sidecar is not a reason to fail the whole run.
+  let filePath;
+  let manifestPath;
+  try {
+    filePath = await resolveSafeReal(projectDirPath, safeName);
+    manifestPath = await resolveSafeReal(projectDirPath, artifactManifestNameFor(safeName));
+  } catch (err) {
+    if (err && err.code === 'EPATHESCAPE') return false;
+    throw err;
+  }
   try {
     await stat(filePath);
   } catch (err) {
     if (err && err.code === 'ENOENT') return false;
     throw err;
   }
-  const manifestPath = path.join(projectDirPath, artifactManifestNameFor(safeName));
   try {
     await stat(manifestPath);
     return false;

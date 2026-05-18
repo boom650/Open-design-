@@ -25,19 +25,6 @@ export function createChatRunService({
   onFinish = null,
 }) {
   const runs = new Map();
-  // Server-side mapping from projectId -> the run currently considered
-  // active for that project. The project-files route uses this to attribute
-  // sidecar-less writes to a run without trusting a client-supplied id —
-  // the in-tree POST /api/projects/:id/files callers do not send one
-  // (registry.ts:writeProjectTextFile, artifact-create.ts), so the
-  // previous client-driven lookup left `pendingArtifactWrites` empty and
-  // the onFinish reconcile never ran.
-  //
-  // Concurrent runs on the same project are rare in this single-user
-  // desktop product, but possible — we adopt last-wins so the newest
-  // activity owns the next reconcile pass; the prior run keeps any
-  // pending entries it already accumulated.
-  const activeByProject = new Map();
 
   const create = (meta = {}) => {
     const now = Date.now();
@@ -85,18 +72,43 @@ export function createChatRunService({
       pendingArtifactWrites: [],
     };
     runs.set(run.id, run);
-    if (projectId) activeByProject.set(projectId, run);
     return run;
   };
 
   const get = (id) => runs.get(id) ?? null;
 
+  // Server-side resolution of the run currently owning manifest-less writes
+  // for a project. The project-files route attributes sidecar-less writes
+  // through this lookup because in-tree callers (registry.ts:
+  // writeProjectTextFile, artifact-create.ts) never send a client id.
+  //
+  // Scan at query time instead of maintaining a Map: a queued run B created
+  // mid-execution of a running run A must NOT displace A as the owner, or
+  // A's subsequent writes get queued onto B and A's sidecars never reconcile
+  // at finish. Bias 'running' over 'queued' so the actually-executing run
+  // wins, and break ties by oldest createdAt so a freshly-queued sibling
+  // can't steal ownership from an older queued run either. O(n) over the
+  // in-memory runs map, bounded by ttl-based cleanup; fine for a desktop app.
   const getActiveByProject = (projectId) => {
     if (typeof projectId !== 'string' || !projectId) return null;
-    const run = activeByProject.get(projectId);
-    if (!run) return null;
-    if (TERMINAL_RUN_STATUSES.has(run.status)) return null;
-    return run;
+    let chosen = null;
+    for (const run of runs.values()) {
+      if (run.projectId !== projectId) continue;
+      if (TERMINAL_RUN_STATUSES.has(run.status)) continue;
+      if (run.finishing) continue;
+      if (!chosen) {
+        chosen = run;
+        continue;
+      }
+      const chosenIsRunning = chosen.status === 'running';
+      const candidateIsRunning = run.status === 'running';
+      if (candidateIsRunning && !chosenIsRunning) {
+        chosen = run;
+      } else if (candidateIsRunning === chosenIsRunning && run.createdAt < chosen.createdAt) {
+        chosen = run;
+      }
+    }
+    return chosen;
   };
 
   const scheduleCleanup = (run) => {
@@ -142,9 +154,6 @@ export function createChatRunService({
     run.exitCode = code;
     run.signal = signal;
     run.updatedAt = Date.now();
-    if (run.projectId && activeByProject.get(run.projectId) === run) {
-      activeByProject.delete(run.projectId);
-    }
     emit(run, 'end', { code, signal, status });
     for (const sse of run.clients) sse.end();
     run.clients.clear();

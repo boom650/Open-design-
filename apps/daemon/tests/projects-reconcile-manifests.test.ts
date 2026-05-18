@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -110,5 +110,48 @@ describe('materializeInferredArtifactManifest', () => {
     await expect(stat(path.join(dir, 'index.html.artifact.json'))).rejects.toMatchObject({
       code: 'ENOENT',
     });
+  });
+
+  it('writes the sidecar to the real resolved path when an inner symlink resolves inside the project', async () => {
+    // Finding 7 positive case: a symlink that stays inside the project
+    // root is fine — the resolver realpath()s it and the sidecar lands
+    // alongside the real file. This guards against an over-eager
+    // EPATHESCAPE that would block legitimate intra-project symlinks.
+    const dir = await makeDir();
+    const realDir = path.join(dir, 'real');
+    await mkdir(realDir, { recursive: true });
+    await symlink(realDir, path.join(dir, 'reports'));
+    await writeFile(path.join(realDir, 'nested.html'), '<html></html>');
+
+    const wrote = await materializeInferredArtifactManifest(dir, 'reports/nested.html');
+
+    expect(wrote).toBe(true);
+    // Sidecar written through the symlink alias resolves to the real
+    // location — assert it via the real path.
+    const manifest = JSON.parse(
+      await readFile(path.join(realDir, 'nested.html.artifact.json'), 'utf8'),
+    );
+    expect(manifest.kind).toBe('html');
+    expect(manifest.entry).toBe('reports/nested.html');
+  });
+
+  it('refuses to write a sidecar when the manifest path escapes the project via a symlink', async () => {
+    // Finding 7 negative case: an intermediate directory swapped to a
+    // symlink pointing outside the project must not allow this onFinish
+    // reconcile pass to drop a sidecar into the wider filesystem. The
+    // helper returns false and writes nothing, matching writeProjectFile()'s
+    // EPATHESCAPE confinement. Using a sibling tmpdir as the symlink
+    // target trips EPATHESCAPE without requiring privileged paths.
+    const dir = await makeDir();
+    const outside = await makeDir();
+    await writeFile(path.join(outside, 'leak.html'), '<html>outside</html>');
+    await symlink(outside, path.join(dir, 'escape'));
+
+    const wrote = await materializeInferredArtifactManifest(dir, 'escape/leak.html');
+
+    expect(wrote).toBe(false);
+    await expect(
+      stat(path.join(outside, 'leak.html.artifact.json')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });
