@@ -96,6 +96,7 @@ Tightly coupled with:
 when **any** of these change:
 
 - `apps/landing-page/**`
+- `design-templates/**`
 - `skills/**`
 - `design-systems/**`
 - `craft/**`
