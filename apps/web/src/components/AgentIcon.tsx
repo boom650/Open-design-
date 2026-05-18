@@ -13,6 +13,7 @@ interface Props {
 // file in that folder and add the id here.
 const ICON_EXT: Record<string, 'svg' | 'png'> = {
   claude: 'svg',
+  codebuddy: 'svg',
   codex: 'svg',
   gemini: 'svg',
   opencode: 'svg',
