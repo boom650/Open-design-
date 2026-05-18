@@ -476,6 +476,20 @@ function previewViewportStyle(
   };
 }
 
+export function commentPreviewCanvasSize(
+  canvasSize: PreviewCanvasSize | undefined,
+  options: { boardMode: boolean; sidePanelCollapsed: boolean },
+): PreviewCanvasSize | undefined {
+  if (!canvasSize || !options.boardMode) return canvasSize;
+  const horizontalPadding = 16;
+  const sideDockGap = 12;
+  const sideDockWidth = options.sidePanelCollapsed ? 42 : 320;
+  return {
+    width: Math.max(1, canvasSize.width - horizontalPadding - sideDockGap - sideDockWidth),
+    height: Math.max(1, canvasSize.height - horizontalPadding),
+  };
+}
+
 export function effectivePreviewScale(
   viewport: PreviewViewportId,
   previewScale: number,
@@ -3748,6 +3762,10 @@ function HtmlViewer({
   const [strokePoints, setStrokePoints] = useState<StrokePoint[]>([]);
   const previewStateKey = `${projectId}:${file.name}`;
   const previewScale = zoom / 100;
+  const boardPreviewCanvasSize = commentPreviewCanvasSize(previewBodySize, {
+    boardMode,
+    sidePanelCollapsed: commentSidePanelCollapsed,
+  });
 
   function deploymentMapForCurrentFile(items: WebDeploymentInfo[]) {
     const next: Partial<Record<WebDeployProviderId, WebDeploymentInfo>> = {};
@@ -3871,7 +3889,7 @@ function HtmlViewer({
   const [slideState, setSlideState] = useState<SlideState | null>(
     () => htmlPreviewSlideState.get(previewStateKey) ?? null,
   );
-  const overlayPreviewScale = effectivePreviewScale(previewViewport, previewScale, previewBodySize);
+  const overlayPreviewScale = effectivePreviewScale(previewViewport, previewScale, boardPreviewCanvasSize);
   const shareRef = useRef<HTMLDivElement | null>(null);
   const [chromeActionsHost, setChromeActionsHost] = useState<HTMLElement | null>(null);
   useEffect(() => {
@@ -6003,7 +6021,7 @@ function HtmlViewer({
         ) : mode === 'preview' ? (
           <div
             className={`${manualEditMode ? 'manual-edit-workspace' : commentPreviewLayoutClass} preview-viewport preview-viewport-${previewViewport}`}
-            style={previewViewportStyle(previewViewport, previewScale, previewBodySize)}
+            style={previewViewportStyle(previewViewport, previewScale, boardPreviewCanvasSize)}
           >
             {manualEditMode ? (
               <ManualEditPanel
@@ -6238,9 +6256,7 @@ function HtmlViewer({
                 && !activeInspectTarget
                 && !activeCommentTarget ? (
                 <div
-                  className={`inspect-empty-hint-container${
-                    boardMode && !commentSidePanelCollapsed ? ' comment-side-panel-open' : ''
-                  }`}
+                  className="inspect-empty-hint-container"
                   data-testid="inspect-empty-hint-container"
                 >
                   {liveCommentTargets.size === 0 ? (
