@@ -1,7 +1,7 @@
 /*
  * Atelier Zero — landing page styles.
  *
- * Mirrors `skills/open-design-landing/example.html` <style> block 1:1, plus
+ * Mirrors `design-templates/open-design-landing/example.html` <style> block 1:1, plus
  * a Google Fonts import so we do not need to inject <link rel='preconnect'>
  * tags into the document head from a server component.
  *
