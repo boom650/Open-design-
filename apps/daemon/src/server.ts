@@ -1382,12 +1382,33 @@ export function createAgentRuntimeEnv(
   toolTokenGrant: { token?: string } | null = null,
   nodeBin: string = process.execPath,
 ): NodeJS.ProcessEnv {
-  const env = {
+  const env: NodeJS.ProcessEnv = {
     ...baseEnv,
     OD_DATA_DIR: RUNTIME_DATA_DIR,
     OD_DAEMON_URL: daemonUrl,
     OD_NODE_BIN: nodeBin,
   };
+
+  // Ensure the node binary directory is on PATH so agent sub-processes —
+  // in particular npm .cmd shims on Windows that run `"node" script.js` —
+  // can find the same node binary that runs the daemon even when the daemon
+  // was launched with a full path to node and the directory was not on PATH.
+  const nodeBinDir = path.dirname(nodeBin);
+  if (nodeBinDir) {
+    const existingPath = typeof env.PATH === 'string' ? env.PATH : '';
+    const seenPathParts = new Set();
+    const parts = [nodeBinDir, ...existingPath.split(path.delimiter)]
+      .filter((p) => p.length > 0)
+      .filter((p) => {
+        const key = process.platform === 'win32' ? p.toLowerCase() : p;
+        if (seenPathParts.has(key)) return false;
+        seenPathParts.add(key);
+        return true;
+      });
+    if (parts.length > 0) {
+      env.PATH = parts.join(path.delimiter);
+    }
+  }
 
   if (toolTokenGrant?.token) {
     env.OD_TOOL_TOKEN = toolTokenGrant.token;
@@ -1396,6 +1417,10 @@ export function createAgentRuntimeEnv(
   }
 
   return env;
+}
+
+function isBenignStdinClosedError(err): boolean {
+  return err?.code === 'EPIPE' || err?.code === 'EOF' || err?.message === 'write EOF';
 }
 
 export function createAgentRuntimeToolPrompt(
@@ -8785,7 +8810,12 @@ export async function startServer({
         // crash the daemon. Swallow it — the regular exit/close handlers
         // below already route the underlying failure to SSE via stderr.
         child.stdin.on('error', (err) => {
-          if (err.code !== 'EPIPE') {
+          // EPIPE = Unix broken-pipe when child closes its stdin read end
+          // early. 'write EOF' (err.code 'EOF') = Windows equivalent of
+          // the same condition via UV_EOF. Both mean the child exited before
+          // reading stdin — the process exit/close handlers already route
+          // the underlying failure to SSE via stderr, so swallow these here.
+          if (!isBenignStdinClosedError(err)) {
             send(
               'error',
               createSseErrorPayload(
@@ -9351,7 +9381,7 @@ export async function startServer({
           // Swallow EPIPE here for the same reason as the listener above —
           // a fast-exiting child has already routed its failure through
           // stderr / exit handlers.
-          if (err && err.code !== 'EPIPE') throw err;
+          if (!isBenignStdinClosedError(err)) throw err;
         }
         run.stdinOpen = true;
       } else {
