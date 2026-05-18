@@ -1,43 +1,47 @@
 import type { Express } from 'express';
 import fs from 'node:fs';
 import { SIDECAR_ENV } from '@open-design/sidecar-proto';
+import { listMcpKeys, revealMcpKey } from './mcp-key-store.js';
 import { buildMcpInstallPayload } from './mcp-install-info.js';
-import { MCP_TEMPLATES, buildAcpMcpServers, buildClaudeMcpJson, isManagedProjectCwd, readMcpConfig, writeMcpConfig } from './mcp-config.js';
-import { beginAuth, exchangeCodeForToken, refreshAccessToken } from './mcp-oauth.js';
-import { clearToken, getToken, isTokenExpired, readAllTokens, setToken } from './mcp-tokens.js';
+import { isNetworkExposed } from './network-config.js';
+import { MCP_TEMPLATES, readMcpConfig, writeMcpConfig } from './mcp-config.js';
+import { beginAuth, exchangeCodeForToken } from './mcp-oauth.js';
+import { clearToken, getToken, setToken } from './mcp-tokens.js';
 import type { RouteDeps } from './server-context.js';
 
 export interface RegisterMcpRoutesDeps extends RouteDeps<'http' | 'paths' | 'mcp'> {}
 
-export function registerMcpRoutes(app: Express, ctx: RegisterMcpRoutesDeps) {
-  const { isLocalSameOrigin, resolvedPortRef, sendApiError } = ctx.http;
-  const { OD_BIN, RUNTIME_DATA_DIR, PROJECTS_DIR } = ctx.paths;
-  const { pendingAuth, daemonUrlRef } = ctx.mcp;
-  const getResolvedPort = () => resolvedPortRef.current;
-  const getDaemonUrl = () => daemonUrlRef.current;
-  // Surfaces the absolute paths to the daemon's Node-compatible runtime and
-  // CLI entry so the Settings → MCP server panel can render snippets that work
-  // even when `od` isn't on the user's PATH (the common case for source clones
-  // - and macOS/Linux ship a /usr/bin/od octal-dump tool that shadows ours
-  // anyway). Cached for 5s because the panel pings on every open and these
-  // paths cannot change without a daemon restart.
-  const INSTALL_INFO_TTL_MS = 5000;
-  let installInfoCache: { t: number; payload: object } | null = null;
+const INSTALL_INFO_TTL_MS = 5000;
+let installInfoCache: { t: number; payload: object } | null = null;
 
-  app.get('/api/mcp/install-info', (req, res) => {
+export function bustInstallInfoCache() {
+  installInfoCache = null;
+}
+
+export function registerMcpRoutes(app: Express, ctx: RegisterMcpRoutesDeps) {
+  const { isLocalSameOrigin, resolvedPortRef } = ctx.http;
+  const { OD_BIN, RUNTIME_DATA_DIR } = ctx.paths;
+  const { pendingAuth, authEnabledRef, effectiveHost } = ctx.mcp;
+  const getResolvedPort = () => resolvedPortRef.current;
+
+  app.get('/api/mcp/install-info', async (req, res) => {
     if (!isLocalSameOrigin(req, getResolvedPort())) {
       return res.status(403).json({ error: 'cross-origin request rejected' });
     }
     const now = Date.now();
-    if (installInfoCache && now - installInfoCache.t < INSTALL_INFO_TTL_MS) {
-      return res.json(installInfoCache.payload);
+
+    // Decrypt the API key on every request (not cached) to avoid keeping
+    // plaintext secrets in memory longer than necessary.
+    let apiKey: string | undefined;
+    const mcpKeys = await listMcpKeys(RUNTIME_DATA_DIR);
+    if (mcpKeys.length > 0 && mcpKeys[0]) {
+      const revealed = await revealMcpKey(RUNTIME_DATA_DIR, mcpKeys[0].id);
+      if (revealed) apiKey = revealed.key;
     }
-    // process.execPath is the absolute path to the Node-compatible
-    // runtime that is running the daemon RIGHT NOW. In packaged builds
-    // this may be Electron running with ELECTRON_RUN_AS_NODE=1 rather
-    // than a separate bundled Node binary; the helper surfaces that env
-    // requirement with the command so IDE-spawned MCP clients can
-    // reproduce the same mode from a minimal OS launcher environment.
+
+    if (installInfoCache && now - installInfoCache.t < INSTALL_INFO_TTL_MS) {
+      return res.json({ ...installInfoCache.payload, ...(apiKey ? { apiKey, mcpKey: apiKey, remoteMcpKey: apiKey } : {}) });
+    }
     const cliPath = OD_BIN;
     // The daemon was bootstrapped as a sidecar (tools-dev, packaged) iff
     // bootstrapSidecarRuntime stamped OD_SIDECAR_IPC_PATH into the env.
@@ -53,6 +57,10 @@ export function registerMcpRoutes(app: Express, ctx: RegisterMcpRoutesDeps) {
     if (isSidecarMode) {
       sidecarEnv[SIDECAR_ENV.IPC_PATH] = sidecarIpcPath;
     }
+    // authRequired = true whenever auth is active (key exists OR env-enabled),
+    // regardless of whether we could reveal the actual key value. This ensures
+    // OD_MCP_TOKEN is always included in the stdio snippet env when needed.
+    const authRequired = !!(apiKey || authEnabledRef.value);
     const payload = buildMcpInstallPayload({
       cliPath,
       cliExists: fs.existsSync(cliPath),
@@ -64,9 +72,13 @@ export function registerMcpRoutes(app: Express, ctx: RegisterMcpRoutesDeps) {
       electronAsNode: process.env.ELECTRON_RUN_AS_NODE === '1',
       isSidecarMode,
       sidecarEnv,
+      authRequired,
+      networkExposed: isNetworkExposed(effectiveHost ?? '127.0.0.1'),
+      bindHost: effectiveHost ?? '127.0.0.1',
+      ...(process.env.OD_PUBLIC_BASE_URL ? { publicBaseUrl: process.env.OD_PUBLIC_BASE_URL } : {}),
     });
     installInfoCache = { t: now, payload };
-    res.json(payload);
+    res.json({ ...payload, ...(apiKey ? { apiKey, mcpKey: apiKey, remoteMcpKey: apiKey } : {}) });
   });
 
   // External MCP server configuration. Open Design connects to these as a
@@ -176,16 +188,19 @@ export function registerMcpRoutes(app: Express, ctx: RegisterMcpRoutesDeps) {
     const code = typeof req.query.code === 'string' ? req.query.code : '';
     const state = typeof req.query.state === 'string' ? req.query.state : '';
     const error = typeof req.query.error === 'string' ? req.query.error : '';
+    const openerOrigin = getPublicBaseUrl(req);
     if (error) {
       return res.status(400).type('html').send(renderOAuthResultPage({
         ok: false,
         message: `Auth provider returned error: ${error}`,
+        openerOrigin,
       }));
     }
     if (!code || !state) {
       return res.status(400).type('html').send(renderOAuthResultPage({
         ok: false,
         message: 'Missing code or state — open Settings → External MCP servers and click Connect again.',
+        openerOrigin,
       }));
     }
     const pending = pendingAuth.consume(state);
@@ -193,6 +208,7 @@ export function registerMcpRoutes(app: Express, ctx: RegisterMcpRoutesDeps) {
       return res.status(400).type('html').send(renderOAuthResultPage({
         ok: false,
         message: 'Auth state expired or already used. Click Connect again.',
+        openerOrigin,
       }));
     }
     try {
@@ -229,6 +245,7 @@ export function registerMcpRoutes(app: Express, ctx: RegisterMcpRoutesDeps) {
       res.type('html').send(renderOAuthResultPage({
         ok: true,
         serverId: pending.serverId,
+        openerOrigin,
       }));
     } catch (err: any) {
       console.error(
@@ -238,6 +255,7 @@ export function registerMcpRoutes(app: Express, ctx: RegisterMcpRoutesDeps) {
       res.status(502).type('html').send(renderOAuthResultPage({
         ok: false,
         message: String(err && err.message ? err.message : err),
+        openerOrigin,
       }));
     }
   });
@@ -281,15 +299,20 @@ export function registerMcpRoutes(app: Express, ctx: RegisterMcpRoutesDeps) {
 
 }
 
-function getPublicBaseUrl(req: any) {
+function getPublicBaseUrl(req?: any) {
   const env = process.env.OD_PUBLIC_BASE_URL;
   if (env && /^https?:\/\//i.test(env)) {
     return env.replace(/\/+$/u, '');
   }
-  const proto = req.protocol || 'http';
-  const host = req.get('host');
-  if (!host) return `http://localhost:${process.env.OD_PORT ?? '7456'}`;
-  return `${proto}://${host}`;
+  // When no explicit base URL is configured, derive from the request host.
+  // This ensures LAN/Tailscale users get correct OAuth redirects instead of
+  // being sent back to localhost.
+  if (req?.headers?.host) {
+    const proto = req.headers['x-forwarded-proto'] ?? req.protocol ?? 'http';
+    return `${proto}://${req.headers.host}`;
+  }
+  const port = process.env.OD_PORT ?? '7456';
+  return `http://127.0.0.1:${port}`;
 }
 
 function mcpOAuthCallbackUrl(req: any) {
@@ -307,6 +330,7 @@ function renderOAuthResultPage(opts: any) {
   const payload = ok
     ? { type: 'mcp-oauth', ok: true, serverId: opts.serverId ?? null }
     : { type: 'mcp-oauth', ok: false, message: opts.message ?? null };
+  const targetOrigin = opts.openerOrigin ?? '*';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -355,7 +379,7 @@ function renderOAuthResultPage(opts: any) {
     try {
       var payload = ${JSON.stringify(payload)};
       if (window.opener && !window.opener.closed) {
-        window.opener.postMessage(payload, '*');
+        window.opener.postMessage(payload, ${JSON.stringify(targetOrigin)});
       }
       if (window.BroadcastChannel) {
         var bc = new BroadcastChannel('open-design-mcp-oauth');

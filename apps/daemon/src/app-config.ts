@@ -92,6 +92,9 @@ export interface AppConfigPrefs {
   privacyDecisionAt?: number | null;
   orbit?: OrbitConfigPrefs;
   customInstructions?: string | null;
+  bindHost?: string;
+  port?: number;
+  allowedHosts?: string[];
 }
 
 const ALLOWED_KEYS: ReadonlySet<keyof AppConfigPrefs> = new Set([
@@ -108,6 +111,9 @@ const ALLOWED_KEYS: ReadonlySet<keyof AppConfigPrefs> = new Set([
   'privacyDecisionAt',
   'orbit',
   'customInstructions',
+  'bindHost',
+  'port',
+  'allowedHosts',
 ] as const);
 
 function configFile(dataDir: string): string {
@@ -305,6 +311,14 @@ function applyConfigValue(
       delete target[key];
     }
   }
+  if (key === 'bindHost') {
+    if (typeof value === 'string') target[key] = value;
+    return;
+  }
+  if (key === 'port') {
+    if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65535) target[key] = value;
+    return;
+  }
   if (key === 'customInstructions') {
     if (typeof value === 'string') {
       target[key] = value.slice(0, 5000);
@@ -312,6 +326,13 @@ function applyConfigValue(
       target[key] = value;
     }
     return;
+  }
+  if (key === 'allowedHosts') {
+    if (Array.isArray(value) && value.every((v) => typeof v === 'string')) {
+      target[key] = value;
+    } else {
+      delete target[key];
+    }
   }
 }
 

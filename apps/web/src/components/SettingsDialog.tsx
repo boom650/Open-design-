@@ -31,9 +31,7 @@ import {
   isStoredMediaProviderEntryEmpty,
   isStoredMediaProviderEntryPresent,
   KNOWN_PROVIDERS,
-  hasAnyConfiguredProvider,
   mergeDaemonMediaProviders,
-  syncComposioConfigToDaemon,
   syncConfigToDaemon,
   syncMediaProvidersToDaemon,
 } from '../state/config';
@@ -45,11 +43,6 @@ import {
   API_PROTOCOL_TABS,
   SUGGESTED_MODELS_BY_PROTOCOL,
 } from '../state/apiProtocols';
-import {
-  MAX_MAX_TOKENS,
-  MIN_MAX_TOKENS,
-  modelMaxTokensDefault,
-} from '../state/maxTokens';
 import type {
   AgentInfo,
   ApiProtocol,
@@ -58,7 +51,6 @@ import type {
   AppTheme,
   AppVersionInfo,
   ConnectionTestResponse,
-  OrbitRunSummary,
   OrbitStatusResponse,
   ExecMode,
   ProviderModelOption,
@@ -101,6 +93,8 @@ import {
   showCompletionNotification,
 } from '../utils/notifications';
 
+import { isPackagedDesktop } from '../utils/desktop';
+
 export type SettingsSection =
   | 'execution'
   | 'media'
@@ -111,6 +105,8 @@ export type SettingsSection =
   | 'mcpClient'
   | 'language'
   | 'appearance'
+  | 'desktop'
+  | 'network'
   | 'critiqueTheater'
   | 'notifications'
   | 'pet'
@@ -1481,6 +1477,8 @@ export function SettingsDialog({
     mcpClient: { title: t('settings.externalMcpTitle'), subtitle: t('settings.externalMcpHint') },
     language: { title: t('settings.language'), subtitle: t('settings.languageHint') },
     appearance: { title: t('settings.appearance'), subtitle: t('settings.appearanceHint') },
+    desktop: { title: t('settings.desktop'), subtitle: t('settings.desktopHint') },
+    network: { title: t('settings.network'), subtitle: t('settings.networkHint') },
     critiqueTheater: {
       title: t('critiqueTheater.settingsNav'),
       subtitle: t('critiqueTheater.settingsNavHint'),
@@ -1699,6 +1697,32 @@ export function SettingsDialog({
                 <small>{t('settings.appearanceHint')}</small>
               </span>
             </button>
+            {isPackagedDesktop() && (
+              <button
+                type="button"
+                className={`settings-nav-item${activeSection === 'desktop' ? ' active' : ''}`}
+                onClick={() => setActiveSection('desktop')}
+              >
+                <Icon name="settings" size={18} />
+                <span>
+                  <strong>{t('settings.desktop')}</strong>
+                  <small>{t('settings.desktopHint')}</small>
+                </span>
+              </button>
+            )}
+            {daemonLive && (
+              <button
+                type="button"
+                className={`settings-nav-item${activeSection === 'network' ? ' active' : ''}`}
+                onClick={() => setActiveSection('network')}
+              >
+                <Icon name="link" size={18} />
+                <span>
+                  <strong>{t('settings.network')}</strong>
+                  <small>{t('settings.networkHint')}</small>
+                </span>
+              </button>
+            )}
             <button
               type="button"
               className={`settings-nav-item${activeSection === 'critiqueTheater' ? ' active' : ''}`}
@@ -2746,6 +2770,14 @@ export function SettingsDialog({
 
           {activeSection === 'appearance' ? (
             <AppearanceSection cfg={cfg} setCfg={setCfg} />
+          ) : null}
+
+          {activeSection === 'desktop' ? (
+            <DesktopSection />
+          ) : null}
+
+          {activeSection === 'network' ? (
+            <NetworkSection daemonLive={daemonLive} />
           ) : null}
 
           {activeSection === 'critiqueTheater' ? (
@@ -4530,6 +4562,7 @@ type McpClientId =
   | 'vscode'
   | 'zed'
   | 'windsurf'
+  | 'gemini'
   | 'antigravity';
 
 interface McpInstallInfo {
@@ -4541,6 +4574,9 @@ interface McpInstallInfo {
   cliExists: boolean;
   nodeExists: boolean;
   buildHint: string | null;
+  networkExposed?: boolean;
+  remoteUrl?: string;
+  remoteMcpKey?: string;
 }
 
 interface McpStdioServerConfig {
@@ -4563,6 +4599,10 @@ interface McpClient {
   buildInstruction: (info: McpInstallInfo) => string;
   buildSnippet: (info: McpInstallInfo) => string;
   buildSnippetLang: (info: McpInstallInfo) => 'bash' | 'json' | 'toml';
+  // Remote (Streamable HTTP) snippet builder. Uses remoteUrl and
+  // Authorization header instead of stdio command/args.
+  buildRemoteSnippet: (info: McpInstallInfo) => string;
+  buildRemoteSnippetLang: (info: McpInstallInfo) => 'bash' | 'json' | 'toml';
   // Optional one-click install action. Currently only Cursor
   // supports deeplinks of this shape.
   buildDeeplink?: (info: McpInstallInfo) => string;
@@ -4631,6 +4671,151 @@ function buildSharedMcpJson(info: McpInstallInfo): string {
 }`;
 }
 
+function buildRemoteHeaders(info: McpInstallInfo): Record<string, string> {
+  if (!info.remoteMcpKey) return {};
+  return { Authorization: 'Bearer $OD_MCP_TOKEN' };
+}
+
+// Windsurf uses ${env:VAR_NAME} interpolation syntax in mcp_config.json,
+// unlike shell-based tools where $VAR_NAME is expanded by the shell.
+function toWindsurfInterpolation(s: string): string {
+  return s.replace(/\$([A-Z_][A-Z0-9_]*)/g, '${env:$1}');
+}
+
+function buildWindsurfMcpJson(info: McpInstallInfo): string {
+  const inner = buildMcpStdioServerConfig(info);
+  if (inner.env) {
+    inner.env = Object.fromEntries(
+      Object.entries(inner.env).map(([k, v]) => [k, toWindsurfInterpolation(v)])
+    );
+  }
+  const innerJson = JSON.stringify(inner, null, 2)
+    .split('\n')
+    .map((line, i) => (i === 0 ? line : `    ${line}`))
+    .join('\n');
+  return `{
+  "mcpServers": {
+    "open-design": ${innerJson}
+  }
+}`;
+}
+
+function buildWindsurfRemoteMcpJson(info: McpInstallInfo): string {
+  const headers = buildRemoteHeaders(info);
+  const windsurfHeaders = Object.fromEntries(
+    Object.entries(headers).map(([k, v]) => [k, toWindsurfInterpolation(v)])
+  );
+  const server: Record<string, unknown> = { url: info.remoteUrl ?? '' };
+  if (Object.keys(windsurfHeaders).length > 0) server.headers = windsurfHeaders;
+  const innerJson = JSON.stringify(server, null, 2)
+    .split('\n')
+    .map((line, i) => (i === 0 ? line : `    ${line}`))
+    .join('\n');
+  return `{
+  "mcpServers": {
+    "open-design": ${innerJson}
+  }
+}`;
+}
+
+function buildSharedRemoteMcpJson(info: McpInstallInfo): string {
+  const headers = buildRemoteHeaders(info);
+  const server: Record<string, unknown> = { url: info.remoteUrl ?? '' };
+  if (Object.keys(headers).length > 0) server.headers = headers;
+  const innerJson = JSON.stringify(server, null, 2)
+    .split('\n')
+    .map((line, i) => (i === 0 ? line : `    ${line}`))
+    .join('\n');
+  return `{
+  "mcpServers": {
+    "open-design": ${innerJson}
+  }
+}`;
+}
+
+function McpKeysSection({ info, onKeyChanged }: { info: McpInstallInfo | null; onKeyChanged: () => void }) {
+  const { t } = useI18n();
+  const [keys, setKeys] = useState<Array<{ id: string; keyPrefix: string; label: string; createdAt: number }>>([]);
+  const [revealedKeys, setRevealedKeys] = useState<Map<string, string>>(new Map());
+  const [generating, setGenerating] = useState(false);
+  const [shellEnvFile, setShellEnvFile] = useState<string | null>(null);
+
+  const loadKeys = () => {
+    fetch('/api/mcp-keys')
+      .then((r) => (r.ok ? r.json() : { keys: [] }))
+      .then((data: { keys: Array<{ id: string; keyPrefix: string; label: string; createdAt: number }> }) => setKeys(data.keys))
+      .catch(() => {});
+  };
+
+  useEffect(() => { loadKeys(); }, []);
+
+  const handleGenerate = async () => {
+    setGenerating(true);
+    setShellEnvFile(null);
+    try {
+      const res = await fetch('/api/mcp-keys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label: '' }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.shellEnvFile) setShellEnvFile(data.shellEnvFile);
+        loadKeys();
+        onKeyChanged();
+      }
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleReveal = async (id: string) => {
+    try {
+      const res = await fetch(`/api/mcp-keys/${id}`);
+      if (res.ok) {
+        const data = await res.json();
+        setRevealedKeys((prev) => new Map(prev).set(id, data.key));
+      }
+    } catch { /* ignore */ }
+  };
+
+  const key = keys[0] ?? null;
+
+  return (
+    <div>
+      <p className="settings-label">{t('settings.mcpKeysTitle')}</p>
+      {(info as any)?.networkExposed && !key && !(info?.env?.OD_API_KEY && info.env.OD_API_KEY !== '<your-api-key>') ? (
+        <div className="settings-card warn" style={{ fontSize: 12, marginBottom: 8 }}>
+          {t('settings.mcpKeysNetworkWarning')}
+        </div>
+      ) : null}
+      {shellEnvFile ? (
+        <div className="settings-card" style={{ fontSize: 12, marginBottom: 8 }}>
+          {t('settings.mcpKeysShellEnv', { file: shellEnvFile })}
+        </div>
+      ) : null}
+      {!key ? (
+        <p className="hint" style={{ marginBottom: 8 }}>{t('settings.mcpKeysEmpty')}</p>
+      ) : (
+        <div className="mcp-key-row" style={{ marginBottom: 8 }}>
+          <code>{revealedKeys.get(key.id) || `${key.keyPrefix}...`}</code>
+          <button type="button" className="ghost" onClick={() => handleReveal(key.id)}>
+            {t('settings.mcpKeysReveal')}
+          </button>
+        </div>
+      )}
+      <button
+        type="button"
+        className="ghost"
+        disabled={generating}
+        onClick={handleGenerate}
+      >
+        {generating ? '...' : key ? t('settings.mcpKeysRotate') : t('settings.mcpKeysGenerate')}
+      </button>
+    </div>
+  );
+}
+
 function IntegrationsSection() {
   const { t } = useI18n();
 
@@ -4645,6 +4830,15 @@ function IntegrationsSection() {
         return `claude mcp add-json --scope user open-design '${inner}'`;
       },
       buildSnippetLang: () => 'bash',
+      buildRemoteSnippet: (info) => {
+        const url = info.remoteUrl ?? '';
+        const headers = buildRemoteHeaders(info);
+        if (Object.keys(headers).length > 0) {
+          return `claude mcp add --transport http open-design ${url} --header "Authorization: Bearer $OD_MCP_TOKEN"`;
+        }
+        return `claude mcp add --transport http open-design ${url}`;
+      },
+      buildRemoteSnippetLang: () => 'bash',
     },
     {
       id: 'codex',
@@ -4660,6 +4854,14 @@ function IntegrationsSection() {
       },
       buildSnippet: (info) => `[mcp_servers.open-design]\ncommand = ${JSON.stringify(info.command)}\nargs = ${JSON.stringify(info.args)}${buildCodexEnvToml(info)}`,
       buildSnippetLang: () => 'toml',
+      buildRemoteSnippet: (info) => {
+        const lines = [`[mcp_servers.open-design]`, `url = ${JSON.stringify(info.remoteUrl ?? '')}`];
+        if (info.remoteMcpKey) {
+          lines.push(`bearer_token_env_var = "OD_MCP_TOKEN"`);
+        }
+        return lines.join('\n');
+      },
+      buildRemoteSnippetLang: () => 'toml',
     },
     {
       id: 'cursor',
@@ -4671,6 +4873,8 @@ function IntegrationsSection() {
         }),
       buildSnippet: buildSharedMcpJson,
       buildSnippetLang: () => 'json',
+      buildRemoteSnippet: buildSharedRemoteMcpJson,
+      buildRemoteSnippetLang: () => 'json',
       buildDeeplink: (info) => {
         const inner = buildMcpStdioServerConfig(info);
         const encoded = utf8Btoa(JSON.stringify(inner));
@@ -4688,6 +4892,11 @@ function IntegrationsSection() {
         }),
       buildSnippet: (info) => `{\n  "servers": {\n    "open-design": {\n      "type": "stdio",\n      "command": ${JSON.stringify(info.command)},\n      "args": ${JSON.stringify(info.args)}${info.env && Object.keys(info.env).length > 0 ? `,\n      "env": ${JSON.stringify(info.env)}` : ''}\n    }\n  }\n}`,
       buildSnippetLang: () => 'json',
+      buildRemoteSnippet: (info) => {
+        const headers = buildRemoteHeaders(info);
+        return `{\n  "servers": {\n    "open-design": {\n      "type": "http",\n      "url": ${JSON.stringify(info.remoteUrl ?? '')}${Object.keys(headers).length > 0 ? `,\n      "headers": ${JSON.stringify(headers, null, 6).split('\n').map((l, i) => i === 0 ? l : '      ' + l).join('\n')}` : ''}\n    }\n  }\n}`;
+      },
+      buildRemoteSnippetLang: () => 'json',
     },
     {
       id: 'antigravity',
@@ -4696,6 +4905,8 @@ function IntegrationsSection() {
       buildInstruction: () => t('settings.mcpInstructionAntigravity'),
       buildSnippet: buildSharedMcpJson,
       buildSnippetLang: () => 'json',
+      buildRemoteSnippet: buildSharedRemoteMcpJson,
+      buildRemoteSnippetLang: () => 'json',
     },
     {
       id: 'zed',
@@ -4707,6 +4918,11 @@ function IntegrationsSection() {
         }),
       buildSnippet: (info) => `{\n  "context_servers": {\n    "open-design": {\n      "source": "custom",\n      "command": ${JSON.stringify(info.command)},\n      "args": ${JSON.stringify(info.args)}${info.env && Object.keys(info.env).length > 0 ? `,\n      "env": ${JSON.stringify(info.env)}` : ''}\n    }\n  }\n}`,
       buildSnippetLang: () => 'json',
+      buildRemoteSnippet: (info) => {
+        const headers = buildRemoteHeaders(info);
+        return `{\n  "context_servers": {\n    "open-design": {\n      "source": "custom",\n      "url": ${JSON.stringify(info.remoteUrl ?? '')}${Object.keys(headers).length > 0 ? `,\n      "headers": ${JSON.stringify(headers, null, 6).split('\n').map((l, i) => i === 0 ? l : '      ' + l).join('\n')}` : ''}\n    }\n  }\n}`;
+      },
+      buildRemoteSnippetLang: () => 'json',
     },
     {
       id: 'windsurf',
@@ -4716,16 +4932,34 @@ function IntegrationsSection() {
         t('settings.mcpInstructionWindsurf', {
           path: homeConfigPath(info.platform, '~/.codeium/windsurf/mcp_config.json', '%USERPROFILE%\\.codeium\\windsurf\\mcp_config.json'),
         }),
+      buildSnippet: buildWindsurfMcpJson,
+      buildSnippetLang: () => 'json',
+      buildRemoteSnippet: buildWindsurfRemoteMcpJson,
+      buildRemoteSnippetLang: () => 'json',
+    },
+    {
+      id: 'gemini',
+      label: 'Gemini',
+      buildMethod: () => t('settings.mcpMethodJson'),
+      buildInstruction: (info) =>
+        t('settings.mcpInstructionGemini', {
+          path: homeConfigPath(info.platform, '~/.gemini/mcp.json', '%USERPROFILE%\\.gemini\\mcp.json'),
+        }),
       buildSnippet: buildSharedMcpJson,
       buildSnippetLang: () => 'json',
+      buildRemoteSnippet: buildSharedRemoteMcpJson,
+      buildRemoteSnippetLang: () => 'json',
     },
   ];
 
   const [clientId, setClientId] = useState<McpClientId>('claude');
+  const [mcpMode, setMcpMode] = useState<'local' | 'remote'>('local');
   const [pickerOpen, setPickerOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [info, setInfo] = useState<McpInstallInfo | null>(null);
   const [infoError, setInfoError] = useState<string | null>(null);
+  const [restarting, setRestarting] = useState(false);
+  const restartingRef = useRef(false);
   const pickerRef = useRef<HTMLDivElement | null>(null);
   // The reset is wired through a ref-driven timer rather than effect
   // cleanup so re-clicks during the 2s window restart the countdown.
@@ -4757,10 +4991,11 @@ function IntegrationsSection() {
   // Pull the absolute paths to node + cli.js from the running daemon
   // so snippets work even when `od` isn't on PATH (the realistic
   // case for source clones, plus macOS/Linux ship a /usr/bin/od that
-  // shadows any global install). Fetched on mount; if the daemon is
-  // unreachable we surface a clear error instead of a half-built
-  // snippet that would silently fail when pasted.
+  // shadows any global install). Fetched on mount AND when info is
+  // reset to null (MCP key generated/revoked triggers onKeyChanged
+  // → setInfo(null) → this effect re-fetches with the new key).
   useEffect(() => {
+    if (info !== null) return;
     let cancelled = false;
     fetch('/api/mcp/install-info')
       .then(async (res) => {
@@ -4779,12 +5014,19 @@ function IntegrationsSection() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [info]);
 
   const client = MCP_CLIENTS.find((c) => c.id === clientId) ?? MCP_CLIENTS[0]!;
-  const snippet = info ? client.buildSnippet(info) : '';
+  const isRemote = mcpMode === 'remote';
+  const snippet = info
+    ? isRemote
+      ? client.buildRemoteSnippet(info)
+      : client.buildSnippet(info)
+    : '';
   const snippetLang: 'bash' | 'json' | 'toml' = info
-    ? client.buildSnippetLang(info)
+    ? isRemote
+      ? client.buildRemoteSnippetLang(info)
+      : client.buildSnippetLang(info)
     : 'json';
 
   // Reset the "Copied" badge when the user flips to a different
@@ -4796,7 +5038,7 @@ function IntegrationsSection() {
       clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
     }
-  }, [clientId]);
+  }, [clientId, mcpMode]);
 
   const onCopy = async () => {
     if (!snippet) return;
@@ -4812,6 +5054,36 @@ function IntegrationsSection() {
     }
   };
 
+  const restartDaemon = async () => {
+    if (restartingRef.current) return;
+    restartingRef.current = true;
+    setRestarting(true);
+    const savedPort = Number(window.location.port) || 7456;
+    try {
+      await fetch('/api/restart', { method: 'POST' });
+    } catch { /* expected — daemon exits */ }
+    const checkHealth = async (retries: number): Promise<boolean> => {
+      for (let i = 0; i < retries; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        try {
+          const resp = await fetch(`${window.location.protocol}//${window.location.hostname}:${savedPort}/api/health`);
+          if (resp.ok) return true;
+        } catch { /* not back yet */ }
+      }
+      return false;
+    };
+    const back = await checkHealth(30);
+    if (back) {
+      setRestarting(false);
+      restartingRef.current = false;
+      window.location.href = `${window.location.protocol}//${window.location.hostname}:${savedPort}`;
+    } else {
+      setRestarting(false);
+      restartingRef.current = false;
+      setInfoError(t('settings.restartFailed'));
+    }
+  };
+
   return (
     <section className="settings-section">
       <div className="mcp-client-body">
@@ -4823,6 +5095,64 @@ function IntegrationsSection() {
             {t('settings.mcpDaemonError', { error: infoError! })}
           </div>
         ) : null}
+
+        {isRemote && info && !info.networkExposed ? (
+          <div className="empty-card warn" style={{ marginBottom: 14 }}>
+            {t('settings.mcpRemoteDisabled')}
+          </div>
+        ) : null}
+
+        <div
+          role="tablist"
+          aria-label={t('settings.mcpInstallTypeAria')}
+          style={{
+            display: 'flex',
+            gap: 0,
+            marginBottom: 14,
+            background: 'var(--bg-muted)',
+            borderRadius: 6,
+            padding: 3,
+          }}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mcpMode === 'local'}
+            onClick={() => setMcpMode('local')}
+            style={{
+              flex: 1,
+              padding: '6px 12px',
+              fontSize: 12,
+              fontWeight: 600,
+              border: 'none',
+              borderRadius: 4,
+              cursor: 'pointer',
+              background: mcpMode === 'local' ? 'var(--bg-panel)' : 'transparent',
+              color: mcpMode === 'local' ? 'var(--text)' : 'var(--text-muted)',
+            }}
+          >
+            {t('settings.mcpTabLocal')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mcpMode === 'remote'}
+            onClick={() => setMcpMode('remote')}
+            style={{
+              flex: 1,
+              padding: '6px 12px',
+              fontSize: 12,
+              fontWeight: 600,
+              border: 'none',
+              borderRadius: 4,
+              cursor: 'pointer',
+              background: mcpMode === 'remote' ? 'var(--bg-panel)' : 'transparent',
+              color: mcpMode === 'remote' ? 'var(--text)' : 'var(--text-muted)',
+            }}
+          >
+            {t('settings.mcpTabRemote')}
+          </button>
+        </div>
 
         {/* Group 1: what the MCP server does */}
         <div className="mcp-capabilities-card">
@@ -4881,12 +5211,7 @@ function IntegrationsSection() {
                     >
                       <span className="ds-picker-item-text">
                         <span className="ds-picker-item-title">{c.label}</span>
-                        <span
-                          style={{
-                            fontSize: 11,
-                            color: 'var(--text-muted)',
-                          }}
-                        >
+                        <span className="ds-picker-sub">
                           {info ? c.buildMethod(info) : ''}
                         </span>
                       </span>
@@ -4936,32 +5261,9 @@ function IntegrationsSection() {
           </div>
         ) : null}
 
-        <div style={{ position: 'relative' }}>
+        <div className="mcp-snippet">
           <pre
-            style={{
-              background: 'var(--surface-2, #11141a)',
-              color: 'var(--fg-1, #e6e6e6)',
-              // Reserve top clearance for the absolutely-positioned
-              // Copy button so the first line of the snippet does not
-              // sit underneath it, and reserve right clearance so a
-              // wrapped bash one-liner stops short of the button rather
-              // than scrolling behind it. The right padding is sized
-              // for the wider "Copied" post-click state (icon + text +
-              // button padding + the 8px right offset) with a few px
-              // of buffer for elevated font sizes / zoom. Issue #632.
-              padding: '40px 104px 12px 14px',
-              borderRadius: 8,
-              overflowX: 'auto',
-              fontFamily:
-                'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-              fontSize: 12,
-              lineHeight: 1.55,
-              margin: 0,
-              userSelect: 'text',
-              whiteSpace: snippetLang === 'bash' ? 'pre-wrap' : 'pre',
-              wordBreak: snippetLang === 'bash' ? 'break-all' : 'normal',
-              minHeight: 60,
-            }}
+            className={snippetLang === 'bash' ? 'wrap' : ''}
             data-lang={snippetLang}
           >
             <code>
@@ -4992,9 +5294,7 @@ function IntegrationsSection() {
 
         {/* "Build the daemon first" lives here — next to the code
             block it explains — rather than at the top of the section
-            before the user has seen anything. A dev-mode pre-condition
-            warning at the very top reads as "something is broken"
-            before the user has even picked their client. */}
+            before the user has seen anything. */}
         {info && (!info.cliExists || !info.nodeExists) ? (
           <div
             className="empty-card"
@@ -5009,8 +5309,7 @@ function IntegrationsSection() {
           </div>
         ) : null}
 
-        {/* Restart note is a "next step" after running the command,
-            not an error — keep it right after the code block. */}
+        {/* Restart note */}
         <div
           style={{
             padding: '10px 12px',
@@ -5027,6 +5326,19 @@ function IntegrationsSection() {
             {t('settings.mcpRestartDetail')}
           </span>
         </div>
+
+        <McpKeysSection info={info} onKeyChanged={() => setInfo(null)} />
+
+        {restarting ? (
+          <div className="settings-actions" style={{ marginTop: 16 }}>
+            <p className="hint" style={{ margin: 0 }}>{t('settings.restartingDaemon')}</p>
+          </div>
+        ) : (
+          <div className="settings-actions" style={{ marginTop: 16 }}>
+            <p className="hint" style={{ margin: 0 }}>{t('settings.networkRestartHint')}</p>
+            <button type="button" className="primary" onClick={restartDaemon}>{t('settings.restartDaemon')}</button>
+          </div>
+        )}
 
           <p className="mcp-running-note">
             {t('settings.mcpRunningNote')}
@@ -5117,32 +5429,328 @@ function AppearanceSection({
   );
 }
 
+function DesktopSection() {
+  const { t } = useI18n();
+  const [enabled, setEnabled] = useState<boolean>(() => false);
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    window.electronAPI?.autoLaunch?.get?.().then((v) => {
+      setEnabled(v);
+      setLoaded(true);
+    }).catch(() => setLoaded(true));
+  }, []);
+
+  const toggle = async () => {
+    const next = !enabled;
+    const ok = await window.electronAPI?.autoLaunch?.set?.(next);
+    if (ok === true) setEnabled(next);
+  };
+
+  if (!isPackagedDesktop()) return null;
+
+  return (
+    <section className="settings-section">
+      <div className="section-head">
+        <div>
+          <h3>{t('settings.desktop')}</h3>
+          <p className="hint">{t('settings.desktopHint')}</p>
+        </div>
+      </div>
+
+      <div className="settings-subsection">
+        <div className="section-head">
+          <div>
+            <h4>{t('settings.autoLaunch')}</h4>
+            <p className="hint">{t('settings.autoLaunchHint')}</p>
+          </div>
+        </div>
+        <div
+          className="seg-control"
+          role="group"
+          aria-label={t('settings.autoLaunch')}
+          style={{ '--seg-cols': 1 } as React.CSSProperties}
+        >
+          <button
+            type="button"
+            className={'seg-btn' + (loaded && enabled ? ' active' : '')}
+            aria-pressed={loaded && enabled}
+            disabled={!loaded}
+            onClick={toggle}
+          >
+            <span className="seg-title">
+              {loaded
+                ? enabled
+                  ? t('common.on')
+                  : t('common.off')
+                : '…'}
+            </span>
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function NetworkSection({ daemonLive }: { daemonLive: boolean }) {
+  const { t } = useI18n();
+  const [bindHost, setBindHost] = useState('127.0.0.1');
+  const [port, setPort] = useState(7456);
+  const [allowedHosts, setAllowedHosts] = useState('');
+  const [keys, setKeys] = useState<Array<{ id: string; label: string; createdAt: number }>>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [newKey, setNewKey] = useState<string | null>(null);
+  const [newKeyId, setNewKeyId] = useState<string | null>(null);
+  const [label, setLabel] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [restarting, setRestarting] = useState(false);
+  const [pendingBindHost, setPendingBindHost] = useState<string | null>(null);
+  const restartingRef = useRef(false);
+  const initialBindHost = useRef<string | null>(null);
+  const initialPort = useRef<number | null>(null);
+  const networkExposed = bindHost !== '127.0.0.1' && bindHost !== '::1' && bindHost !== 'localhost';
+  const portTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (!daemonLive) return;
+    Promise.all([
+      fetch('/api/network-config').then((r) => {
+        if (!r.ok) throw new Error('Failed to load network config');
+        return r.json();
+      }),
+      fetch('/api/auth/keys').then((r) => {
+        if (!r.ok) throw new Error('Failed to load API keys');
+        return r.json();
+      }),
+    ]).then(([nc, ak]) => {
+      setBindHost(nc.bindHost ?? '127.0.0.1');
+      setPort(nc.port ?? 7456);
+      if (initialBindHost.current === null) initialBindHost.current = nc.bindHost ?? '127.0.0.1';
+      if (initialPort.current === null) initialPort.current = nc.port ?? 7456;
+      setAllowedHosts(Array.isArray(nc.allowedHosts) ? nc.allowedHosts.join(', ') : '');
+      setKeys(ak.keys ?? []);
+      setLoaded(true);
+    }).catch(() => {
+      setError(t('settings.networkLoadError'));
+    });
+  }, [daemonLive]);
+
+  const saveConfig = async (patch: Record<string, unknown>) => {
+    setError(null);
+    const portVal = typeof patch.port === 'number' ? patch.port : port;
+    if (patch.port !== undefined && (!Number.isInteger(portVal) || portVal < 1 || portVal > 65535)) {
+      setError(t('settings.networkSaveError'));
+      return;
+    }
+    try {
+      const res = await fetch('/api/network-config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bindHost: patch.bindHost ?? bindHost,
+          port: portVal,
+          allowedHosts: patch.allowedHosts !== undefined
+            ? String(patch.allowedHosts).split(',').map((s: string) => s.trim()).filter(Boolean)
+            : allowedHosts.split(',').map((s) => s.trim()).filter(Boolean),
+        }),
+      });
+      if (!res.ok) setError(t('settings.networkSaveError'));
+      else {
+        const savedBindHost = (patch.bindHost as string) ?? bindHost;
+        const savedPort = typeof patch.port === 'number' ? patch.port : port;
+        void savedBindHost; void savedPort;
+      }
+    } catch {
+      setError(t('settings.networkSaveError'));
+    }
+  };
+
+  const restartDaemon = async () => {
+    if (restartingRef.current) return;
+    restartingRef.current = true;
+    setRestarting(true);
+    setError(null);
+    const savedPort = port || 7456;
+    try {
+      await fetch('/api/restart', { method: 'POST' });
+    } catch { /* expected — daemon exits */ }
+    const checkHealth = async (retries: number): Promise<boolean> => {
+      for (let i = 0; i < retries; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        try {
+          const resp = await fetch(`${window.location.protocol}//${window.location.hostname}:${savedPort}/api/health`);
+          if (resp.ok) return true;
+        } catch { /* not back yet */ }
+      }
+      return false;
+    };
+    const back = await checkHealth(30);
+    if (back) {
+      setRestarting(false);
+      restartingRef.current = false;
+      window.location.href = `${window.location.protocol}//${window.location.hostname}:${savedPort}`;
+    } else {
+      setRestarting(false);
+      restartingRef.current = false;
+      setError(t('settings.restartFailed'));
+    }
+  };
+
+  const generateNewKey = async () => {
+    setError(null);
+    try {
+      const res = await fetch('/api/auth/keys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label }),
+      });
+      if (!res.ok) { setError(t('settings.networkSaveError')); return; }
+      const data = await res.json();
+      setNewKey(data.key);
+      setNewKeyId(data.id);
+      setLabel('');
+      setKeys((k) => [...k, { id: data.id, label: data.label ?? '', createdAt: data.createdAt }]);
+    } catch {
+      setError(t('settings.networkSaveError'));
+    }
+  };
+
+  const revoke = async (id: string) => {
+    setError(null);
+    try {
+      const res = await fetch(`/api/auth/keys/${id}`, { method: 'DELETE' });
+      if (!res.ok) { setError(t('settings.networkSaveError')); return; }
+      setKeys((k) => k.filter((x) => x.id !== id));
+      if (newKeyId === id) { setNewKey(null); setNewKeyId(null); }
+    } catch {
+      setError(t('settings.networkSaveError'));
+    }
+  };
+
+  if (!daemonLive) {
+    return (
+      <section className="settings-section">
+        <div className="section-head"><div><h3>{t('settings.network')}</h3></div></div>
+        <p className="hint">{t('settings.networkRequiresDaemon')}</p>
+      </section>
+    );
+  }
+
+  return (
+    <section className="settings-section">
+      <div className="section-head">
+        <div>
+          <h3>{t('settings.network')}</h3>
+          <p className="hint">{t('settings.networkHint')}</p>
+        </div>
+      </div>
+
+      {networkExposed && (
+        <div className="settings-card warn" style={{ marginBottom: '16px' }}>
+          <strong>{t('settings.networkWarning')}</strong>
+          <p className="hint">{t('settings.networkWarningHint')}</p>
+        </div>
+      )}
+
+      {pendingBindHost && keys.length === 0 && (
+        <div className="settings-card warn" style={{ marginBottom: '16px' }}>
+          <strong>{t('settings.networkKeyRequired')}</strong>
+          <p className="hint">{t('settings.networkKeyRequiredHint')}</p>
+          <div className="settings-actions">
+            <button type="button" className="seg-btn active" onClick={async () => {
+              await generateNewKey();
+              setBindHost(pendingBindHost);
+              saveConfig({ bindHost: pendingBindHost });
+              setPendingBindHost(null);
+            }}>{t('settings.generateAndSwitch')}</button>
+            <button type="button" className="seg-btn" onClick={() => setPendingBindHost(null)}>{t('common.cancel')}</button>
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div className="settings-card danger" style={{ marginBottom: '16px' }}>
+          <strong>{error}</strong>
+        </div>
+      )}
+
+      <div className="settings-subsection">
+        <div className="section-head"><div><h4>{t('settings.bindHost')}</h4><p className="hint">{t('settings.bindHostHint')}</p></div></div>
+        <select aria-label={t('settings.bindHost')} value={pendingBindHost ?? bindHost} onChange={(e) => {
+          const newHost = e.target.value;
+          const exposed = newHost !== '127.0.0.1' && newHost !== '::1' && newHost !== 'localhost';
+          if (exposed && keys.length === 0) {
+            setPendingBindHost(newHost);
+          } else {
+            setBindHost(newHost);
+            saveConfig({ bindHost: newHost });
+          }
+        }} disabled={!loaded}>
+          <option value="127.0.0.1">127.0.0.1 (localhost only)</option>
+          <option value="0.0.0.0">0.0.0.0 (all interfaces)</option>
+        </select>
+      </div>
+
+      <div className="settings-subsection">
+        <div className="section-head"><div><h4>{t('settings.port')}</h4><p className="hint">{t('settings.portHint')}</p></div></div>
+        <input aria-label={t('settings.port')} type="number" value={port} min={1} max={65535} onChange={(e) => { const v = Number(e.target.value); setPort(v); if (portTimer.current) clearTimeout(portTimer.current); portTimer.current = setTimeout(() => saveConfig({ port: v }), 800); }} disabled={!loaded} />
+      </div>
+
+      {networkExposed && (
+        <>
+          <div className="settings-subsection">
+            <div className="section-head"><div><h4>{t('settings.allowedHosts')}</h4><p className="hint">{t('settings.allowedHostsHint')}</p></div></div>
+            <input aria-label={t('settings.allowedHosts')} type="text" value={allowedHosts} placeholder="192.168.1.0/24, 10.0.0.5" onChange={(e) => setAllowedHosts(e.target.value)} onBlur={() => saveConfig({ allowedHosts: allowedHosts })} disabled={!loaded} />
+          </div>
+
+          <div className="settings-subsection">
+            <div className="section-head"><div><h4>{t('settings.apiKeys')}</h4><p className="hint">{t('settings.apiKeysHint')}</p></div></div>
+            {keys.length > 0 && (
+              <ul className="settings-key-list">
+                {keys.map((k) => (
+                  <li key={k.id}>
+                    <span><code>{k.id}</code>{k.label ? ` — ${k.label}` : ''}</span>
+                    <button type="button" className="seg-btn" onClick={() => revoke(k.id)}>{t('settings.revoke')}</button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {newKey && (
+              <div className="settings-new-key">
+                <strong>{t('settings.newApiKey')}:</strong>
+                <code>{newKey}</code>
+                <p className="hint">{t('settings.newApiKeyHint')}</p>
+              </div>
+            )}
+            <div className="settings-actions">
+              <input aria-label={t('settings.keyLabel')} type="text" value={label} placeholder={t('settings.keyLabel')} onChange={(e) => setLabel(e.target.value)} />
+              <button type="button" className="seg-btn active" onClick={generateNewKey}>{t('settings.generateKey')}</button>
+            </div>
+          </div>
+        </>
+      )}
+
+      {networkExposed && keys.length === 0 ? (
+        <div className="settings-card danger" style={{ marginTop: 16 }}>
+          <strong>{t('settings.networkNoKeysWarning')}</strong>
+          <p className="hint">{t('settings.networkNoKeysWarningHint')}</p>
+        </div>
+      ) : restarting ? (
+        <div className="settings-actions" style={{ marginTop: 16 }}>
+          <p className="hint" style={{ margin: 0 }}>{t('settings.restartingDaemon')}</p>
+        </div>
+      ) : (
+        <div className="settings-actions" style={{ marginTop: 16 }}>
+          <p className="hint" style={{ margin: 0 }}>{t('settings.networkRestartHint')}</p>
+          <button type="button" className="primary" onClick={restartDaemon}>{t('settings.restartDaemon')}</button>
+        </div>
+      )}
+    </section>
+  );
+}
+
 /**
  * Settings surface for the M1 Critique Theater rollout toggle.
- *
- * The toggle has two halves on opposite sides of the HTTP boundary:
- *
- *   * Browser-side: `useCritiqueTheaterEnabled` reads / writes the
- *     `open-design:config` localStorage blob; this is what gates
- *     whether `<CritiqueTheaterMount>` actually renders.
- *   * Daemon-side: the rollout resolver in `server.ts` reads
- *     `project.metadata.critiqueTheaterEnabled`, so the daemon only
- *     routes runs through the critique pipeline when the active
- *     project's metadata row says yes (or env / phase / skill policy
- *     overrides it).
- *
- * If we only wrote localStorage, the user would see the mount but
- * every generation would still skip the critique pipeline server-side
- * (Codex + lefarcen P1 on PR #1484). To keep the two halves in
- * lockstep, the setter takes an optional `{ projectId }` and, when
- * provided, does the read-merge-write PATCH on the project's metadata
- * (already shipped by Phase 15 and exercised by the wireup PR).
- *
- * This section threads the currently-open project id when the dialog
- * is opened from `/projects/:id`. When opened from the entry gallery
- * (`/`), the toggle is localStorage-only, and a contextual hint tells
- * the user that per-project persistence requires opening a project
- * first. That matches the actual scope of the wire-up.
  */
 function CritiqueTheaterSection() {
   const { t } = useI18n();

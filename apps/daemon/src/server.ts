@@ -21,6 +21,16 @@ import {
   shouldRenderCodexImagegenOverride,
 } from './prompts/system.js';
 import { expandHomePrefix, resolveProjectRelativePath } from './home-expansion.js';
+import { createAuthMiddleware } from './auth-middleware.js';
+import { allValidHashes, verifyKey, generateKey, listKeys, revokeKey, clearAllKeys } from './auth-store.js';
+import { initMcpKeyStore, allMcpKeyHashes, generateMcpKey, listMcpKeys, revealMcpKey, revokeMcpKey, clearAllMcpKeys } from './mcp-key-store.js';
+import { setShellEnvVar } from './shell-env.js';
+import { createIpAllowlistMiddleware } from './ip-allowlist.js';
+import { renderLoginPage } from './login-page.js';
+import { isNetworkExposed, parseAllowedHosts } from './network-config.js';
+import { effectivePeerFromReq } from './proxy-trust.js';
+import { checkRateLimit, startCleanupInterval as startRateLimitCleanup } from './login-rate-limit.js';
+import { clearAllSessions, createSession, extractSessionCookie, isValidSession, revokeSession, startCleanupInterval } from './session-store.js';
 import { createCommandInvocation } from '@open-design/platform';
 import { SIDECAR_DEFAULTS, SIDECAR_ENV } from '@open-design/sidecar-proto';
 import {
@@ -225,7 +235,7 @@ import {
   readAllTokens,
   setToken,
 } from './mcp-tokens.js';
-import { agentCliEnvForAgent, readAppConfig, readPluginEnvKnobs, writeAppConfig } from './app-config.js';
+import { agentCliEnvForAgent, readAppConfig, readPluginEnvKnobs, writeAppConfig, type AppConfigPrefs } from './app-config.js';
 import { OrbitService, formatLocalProjectTimestamp, renderOrbitTemplateSystemPrompt } from './orbit.js';
 import { buildOrbitNoLiveArtifactSummary } from './orbit-agent-summary.js';
 import {
@@ -318,7 +328,8 @@ import { LiveArtifactRefreshUnavailableError, refreshLiveArtifact } from './live
 import { LiveArtifactRefreshAbortError } from './live-artifacts/refresh.js';
 import { registerConnectorRoutes } from './connectors/routes.js';
 import { registerActiveContextRoutes } from './active-context-routes.js';
-import { registerMcpRoutes } from './mcp-routes.js';
+import { registerMcpRoutes, bustInstallInfoCache } from './mcp-routes.js';
+import { createMcpHttpHandler } from './mcp-http.js';
 import { registerLiveArtifactRoutes } from './live-artifact-routes.js';
 import { registerDeployRoutes, registerDeploymentCheckRoutes } from './deploy-routes.js';
 import { registerMediaRoutes } from './media-routes.js';
@@ -1050,7 +1061,19 @@ function createMarketplaceFetcher(seedId, bundledMarketplaceEntries) {
 }
 
 export function resolveDataDir(raw, projectRoot) {
-  if (!raw) return path.join(projectRoot, '.od');
+  if (!raw) {
+    // Source checkout (running under tools-dev): use <repo>/.od
+    // Installed daemon (pnpm link --global, PM2, etc.): use $HOME/.od
+    // pnpm link --global creates a symlink to the source, so
+    // pnpm-workspace.yaml alone can't distinguish the two cases.
+    // OD_TOOLS_DEV_PARENT_PID is set exclusively by tools-dev.
+    const isDevMode = !!process.env.OD_TOOLS_DEV_PARENT_PID;
+    const dataDir = isDevMode
+      ? path.join(projectRoot, '.od')
+      : migrateOrCreateHomeDir(projectRoot);
+    ensureWritable(dataDir);
+    return dataDir;
+  }
   // expandHomePrefix is shared with media-config.ts so OD_DATA_DIR and
   // OD_MEDIA_CONFIG_DIR can never split state under a $HOME-style value.
   // Some launchers (systemd unit files, NixOS modules, certain Docker
@@ -1060,11 +1083,16 @@ export function resolveDataDir(raw, projectRoot) {
   // separators) into os.homedir() before path.resolve runs so launch
   // surfaces stay consistent.
   const resolved = resolveProjectRelativePath(raw, projectRoot);
+  ensureWritable(resolved);
+  return resolved;
+}
+
+function ensureWritable(dir: string) {
   try {
-    fs.mkdirSync(resolved, { recursive: true });
-    fs.accessSync(resolved, fs.constants.W_OK);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.accessSync(dir, fs.constants.W_OK);
   } catch (err) {
-    const e = err;
+    const e = err as { message: string };
     const currentUser = (() => {
       try {
         return os.userInfo().username;
@@ -1072,19 +1100,69 @@ export function resolveDataDir(raw, projectRoot) {
         return process.env.USER ?? process.env.LOGNAME ?? 'unknown';
       }
     })();
-    const parentDir = path.dirname(resolved);
+    const parentDir = path.dirname(dir);
     throw new Error(
       [
-        `OD_DATA_DIR "${resolved}" is not writable: ${e.message}`,
+        `OD_DATA_DIR "${dir}" is not writable: ${e.message}`,
         `Current user: ${currentUser}`,
         `Check whether the folder or one of its parents is owned by another user, is a symlink to a protected location, or was previously created with sudo.`,
-        `Try: ls -ld "${parentDir}" "${resolved}"`,
+        `Try: ls -ld "${parentDir}" "${dir}"`,
         `If the folder should belong to you, fix ownership/permissions, for example: sudo chown -R "${currentUser}":staff "${parentDir}" && chmod -R u+rwX "${parentDir}"`,
       ].join(' '),
     );
   }
-  return resolved;
 }
+
+const DATA_DIR_PAYLOADS = [
+  'app.sqlite', 'app-config.json', 'daemon-api-keys.json', 'media-config.json',
+  'projects', 'artifacts', 'critique-artifacts', 'skills', 'design-systems',
+  'design-templates', 'connectors', 'composio',
+];
+
+function migrateOrCreateHomeDir(projectRoot: string): string {
+  const homeDir = path.join(os.homedir(), '.od');
+  const legacyDir = path.join(projectRoot, '.od');
+  const marker = path.join(homeDir, '.migrated-from');
+
+  if (fs.existsSync(homeDir)) return homeDir;
+  if (!fs.existsSync(legacyDir)) return homeDir;
+  if (fs.existsSync(marker)) return homeDir;
+
+  // Migrate each payload entry from legacy to home dir
+  try {
+    fs.mkdirSync(homeDir, { recursive: true });
+    for (const entry of DATA_DIR_PAYLOADS) {
+      const src = path.join(legacyDir, entry);
+      if (!fs.existsSync(src)) continue;
+      const lstat = fs.lstatSync(src);
+      if (lstat.isSymbolicLink()) continue;
+      const dst = path.join(homeDir, entry);
+      if (fs.existsSync(dst)) continue;
+      const tmp = dst + '.migrating';
+      copyPathSync(src, tmp);
+      fs.renameSync(tmp, dst);
+    }
+    fs.writeFileSync(marker, JSON.stringify({ from: legacyDir, at: Date.now() }), 'utf8');
+    console.log(`[od] migrated data from ${legacyDir} to ${homeDir}`);
+  } catch (err) {
+    console.warn(`[od] migration from ${legacyDir} to ${homeDir} failed: ${(err as Error).message}`);
+    console.warn(`[od] set OD_DATA_DIR=${legacyDir} to use the previous location`);
+  }
+  return homeDir;
+}
+
+function copyPathSync(src: string, dst: string) {
+  const stat = fs.statSync(src);
+  if (stat.isDirectory()) {
+    fs.mkdirSync(dst, { recursive: true });
+    for (const entry of fs.readdirSync(src)) {
+      copyPathSync(path.join(src, entry), path.join(dst, entry));
+    }
+  } else {
+    fs.copyFileSync(src, dst);
+  }
+}
+
 const RUNTIME_DATA_DIR = resolveDataDir(process.env.OD_DATA_DIR, PROJECT_ROOT);
 const PLUGIN_LOCKFILE_PATH = path.join(RUNTIME_DATA_DIR, 'od-plugin-lock.json');
 // Canonical (realpath-resolved) form of RUNTIME_DATA_DIR for the few callers
@@ -1165,15 +1243,13 @@ const mcpPendingAuth = new PendingAuthCache();
  * ERR_CONNECTION_REFUSED. Misconfiguration is loud: the OAuth provider
  * will reject `redirect_uri` mismatches.
  */
-function getPublicBaseUrl(req) {
+function getPublicBaseUrl(_req) {
   const env = process.env.OD_PUBLIC_BASE_URL;
   if (env && /^https?:\/\//i.test(env)) {
     return env.replace(/\/+$/u, '');
   }
-  const proto = req.protocol || 'http';
-  const host = req.get('host');
-  if (!host) return `http://localhost:${process.env.OD_PORT ?? '7456'}`;
-  return `${proto}://${host}`;
+  const port = process.env.OD_PORT ?? '7456';
+  return `http://127.0.0.1:${port}`;
 }
 
 function mcpOAuthCallbackUrl(req) {
@@ -1885,7 +1961,7 @@ function localOriginFromHeader(value) {
 }
 
 function validateLocalDaemonRequest(req) {
-  if (!isLoopbackPeerAddress(req.socket?.remoteAddress)) {
+  if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
     return {
       ok: false,
       message: 'request peer must be a loopback address',
@@ -2476,12 +2552,23 @@ function resolveAcpStageTimeoutMs(): number | undefined {
 }
 
 export async function startServer({
-  port = 7456,
-  host = process.env.OD_BIND_HOST || '127.0.0.1',
+  port,
+  host,
   returnServer = false,
   desktopPdfExporter = null,
 }: StartServerOptions = {}) {
-  let resolvedPort = port;
+  // Load persisted network settings as fallback layer.
+  const savedPrefs = await readAppConfig(RUNTIME_DATA_DIR).catch(() => ({} as AppConfigPrefs));
+  await initMcpKeyStore(RUNTIME_DATA_DIR);
+  const effectiveHost = host
+    ?? process.env.OD_BIND_HOST
+    ?? savedPrefs.bindHost
+    ?? '127.0.0.1';
+  const effectivePort = port
+    ?? (process.env.OD_PORT ? Number(process.env.OD_PORT) : undefined)
+    ?? savedPrefs.port
+    ?? 7456;
+  let resolvedPort = effectivePort;
   let daemonShuttingDown = false;
   const extraAllowedOrigins = configuredAllowedOrigins();
 
@@ -2498,16 +2585,80 @@ export async function startServer({
   // matching `Authorization: Bearer <token>` header (loopback origins
   // are exempted so the desktop UI keeps working).
   const apiToken = (process.env.OD_API_TOKEN ?? '').trim();
-  if (!isLoopbackHostname(host) && apiToken.length === 0) {
-    throw new Error(
-      `OD_BIND_HOST=${host} requires OD_API_TOKEN to be set. ` +
-      `Generate one with \`openssl rand -hex 32\` and re-launch. ` +
-      `(Loopback hosts 127.0.0.1 / ::1 / localhost do not need a token.)`,
+  const authStoreKeyCount = (await allValidHashes(RUNTIME_DATA_DIR)).length
+    + (await allMcpKeyHashes(RUNTIME_DATA_DIR)).length;
+  if (!isLoopbackHostname(effectiveHost) && apiToken.length === 0 && authStoreKeyCount === 0) {
+    console.warn(
+      `[od] WARNING: OD_BIND_HOST=${effectiveHost} without OD_API_TOKEN or API keys. ` +
+      `Only localhost access allowed until you generate a key in Settings > Network, ` +
+      `or set OD_API_TOKEN with \`openssl rand -hex 32\`.`,
     );
   }
 
   const app = express();
   app.use(express.json({ limit: '4mb' }));
+
+  // ── Network security middleware ──────────────────────────────
+  // When bound to a non-loopback address (e.g. 0.0.0.0), the
+  // daemon is reachable from the LAN. Apply IP allowlist and
+  // API key authentication to prevent unauthorized access.
+  const networkExposed = isNetworkExposed(effectiveHost);
+  const authEnabledRef = {
+    value: networkExposed
+      && ((await allValidHashes(RUNTIME_DATA_DIR)).length
+        + (await allMcpKeyHashes(RUNTIME_DATA_DIR)).length
+        + (apiToken.length > 0 ? 1 : 0)) > 0,
+  };
+  async function refreshAuthEnabled(): Promise<void> {
+    authEnabledRef.value = networkExposed
+      && ((await allValidHashes(RUNTIME_DATA_DIR)).length
+        + (await allMcpKeyHashes(RUNTIME_DATA_DIR)).length
+        + (apiToken.length > 0 ? 1 : 0)) > 0;
+  }
+  if (networkExposed) {
+    const envAllowedHosts = parseAllowedHosts(process.env.OD_ALLOWED_HOSTS);
+    const allowedHosts = envAllowedHosts.length > 0
+      ? envAllowedHosts
+      : (Array.isArray(savedPrefs.allowedHosts) ? savedPrefs.allowedHosts : []);
+    app.use(createIpAllowlistMiddleware(allowedHosts));
+    app.use(createAuthMiddleware({
+      enabledRef: authEnabledRef,
+      networkExposed,
+      isLocalPeer: (ip: string) => isLoopbackPeerAddress(ip),
+      resolveHashes: async () => {
+        const hashes = [
+          ...await allValidHashes(RUNTIME_DATA_DIR),
+          ...await allMcpKeyHashes(RUNTIME_DATA_DIR),
+        ];
+        if (apiToken.length > 0) {
+          hashes.push(crypto.createHash('sha256').update(apiToken).digest('hex'));
+        }
+        return hashes;
+      },
+      verifyKey,
+      resolveSession: isValidSession,
+      extractSessionCookie,
+    }));
+    console.warn(`[od] daemon bound to ${effectiveHost} — accessible from the network`);
+    if (allowedHosts.length === 0) {
+      console.warn('[od] WARNING: no IP allowlist configured; all network hosts can connect. Set OD_ALLOWED_HOSTS or configure in Settings → Network.');
+    }
+    if (!authEnabledRef.value) {
+      console.warn('[od] WARNING: no API keys configured — only localhost access allowed; run `od auth key generate` to create one');
+    }
+    // Security headers for network-exposed daemon.
+    app.use((_req, res, next) => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Referrer-Policy', 'same-origin');
+      next();
+    });
+    // Strict CSP only for the login page — the main web app needs script-src self and connect-src self.
+    app.use(['/login', '/api/auth/login', '/api/auth/reset-keys'], (_req, res, next) => {
+      res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'none'");
+      next();
+    });
+  }
 
   // Plan §3.K1 — bearer-token middleware.
   //
@@ -2520,11 +2671,7 @@ export async function startServer({
     const openProbePaths = new Set(['/api/health', '/api/version', '/api/daemon/status']);
     app.use('/api', (req, res, next) => {
       if (openProbePaths.has(req.path)) return next();
-      // Loopback short-circuit. We ignore the proxied X-Forwarded-For
-      // header here because a reverse proxy MUST always forward the
-      // bearer; the loopback bypass exists for the localhost desktop
-      // UI which has no proxy in the path.
-      if (isLoopbackPeerAddress(req.socket?.remoteAddress)) return next();
+      if (isLoopbackPeerAddress(effectivePeerFromReq(req))) return next();
       const auth = req.get('authorization') ?? '';
       const match = /^Bearer\s+(\S+)\s*$/i.exec(auth);
       if (!match || match[1] !== apiToken) {
@@ -2534,6 +2681,106 @@ export async function startServer({
       }
       return next();
     });
+  }
+
+  // ── Login gateway for LAN browser access ───────────────────────
+  app.get('/login', (req, res) => {
+    if (!authEnabledRef.value) return res.redirect(302, '/');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    const next = typeof req.query.next === 'string' ? req.query.next : '';
+    const isLocal = isLoopbackPeerAddress(effectivePeerFromReq(req));
+    res.send(renderLoginPage(undefined, next, isLocal));
+  });
+
+  app.post('/api/auth/login', express.urlencoded({ extended: false }), async (req, res) => {
+    const ip = effectivePeerFromReq(req) || 'unknown';
+    const { allowed, retryAfterMs } = checkRateLimit(ip);
+    if (!allowed) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Retry-After', String(Math.ceil(retryAfterMs / 1000)));
+      res.status(429).send(renderLoginPage('Too many attempts. Try again in a minute.', undefined, isLoopbackPeerAddress(ip)));
+      return;
+    }
+    const key = req.body?.key;
+    if (typeof key !== 'string' || !key.trim()) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.status(401).send(renderLoginPage('API key is required.', undefined, isLoopbackPeerAddress(ip)));
+      return;
+    }
+    const validHashes = [
+      ...await allValidHashes(RUNTIME_DATA_DIR),
+      ...await allMcpKeyHashes(RUNTIME_DATA_DIR),
+    ];
+    const valid = verifyKey(key.trim(), validHashes);
+    if (!valid) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.status(401).send(renderLoginPage('Invalid API key.', undefined, isLoopbackPeerAddress(ip)));
+      return;
+    }
+    const { token, cookieName } = createSession();
+    res.setHeader('Set-Cookie', [
+      `${cookieName}=${token}`,
+      'HttpOnly',
+      'SameSite=Strict',
+      'Path=/',
+      `Max-Age=${24 * 60 * 60}`,
+    ].join('; '));
+    const next = typeof req.body?.next === 'string' ? req.body.next : '';
+    const safeNext = next.startsWith('/') && !next.startsWith('//') ? next : '/';
+    res.redirect(302, safeNext);
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    // CSRF protection: reject cross-origin POSTs.
+    const origin = req.headers.origin;
+    const host = req.headers.host ?? `localhost:${resolvedPortRef.current}`;
+    const expectedOrigin = `http://${host}`;
+    if (origin && origin !== expectedOrigin) {
+      res.status(403).json({ error: 'FORBIDDEN', reason: 'cross-origin request rejected' });
+      return;
+    }
+    const token = extractSessionCookie(req.headers.cookie);
+    if (token) revokeSession(token);
+    res.setHeader('Set-Cookie', [
+      'od_session=',
+      'HttpOnly',
+      'SameSite=Strict',
+      'Path=/',
+      'Max-Age=0',
+    ].join('; '));
+    res.redirect(302, '/login');
+  });
+
+  // ── Emergency key reset (localhost only) ────────────────────────
+  // When all keys are lost, a user with local machine access can
+  // reset everything by visiting /login from localhost and clicking
+  // "Reset all keys". This deletes every API key and MCP key so the
+  // daemon returns to an unauthenticated state.
+  app.post('/api/auth/reset-keys', express.urlencoded({ extended: false }), async (req, res) => {
+    const clientIp = effectivePeerFromReq(req);
+    if (!isLoopbackPeerAddress(clientIp)) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.status(403).send(renderLoginPage('Key reset is only available from localhost.', undefined, true));
+      return;
+    }
+    const confirmed = req.body?.confirm === 'reset';
+    if (!confirmed) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.status(400).send(renderLoginPage('Confirmation required.', undefined, true));
+      return;
+    }
+    await clearAllKeys(RUNTIME_DATA_DIR);
+    await clearAllMcpKeys(RUNTIME_DATA_DIR);
+    bustInstallInfoCache();
+    await refreshAuthEnabled();
+    console.log(`[od] all API keys and MCP keys reset via localhost emergency reset`);
+    res.redirect(302, '/');
+  });
+
+  if (networkExposed) {
+    startCleanupInterval();
+    startRateLimitCleanup();
   }
 
   // Multi-directory scanning shared by every skill / template surface. The
@@ -2792,11 +3039,179 @@ export async function startServer({
 
   if (fs.existsSync(STATIC_DIR)) {
     app.use(express.static(STATIC_DIR));
+    const indexHtml = path.join(STATIC_DIR, 'index.html');
+    if (fs.existsSync(indexHtml)) {
+      app.get('*', (req, res, next) => {
+        if (req.path.startsWith('/api')) return next();
+        res.sendFile(indexHtml);
+      });
+    }
   }
 
   app.get('/api/health', async (_req, res) => {
     const versionInfo = await readCurrentAppVersionInfo();
     res.json({ ok: true, version: versionInfo.version });
+  });
+
+  // ── Network config & API key management ────────────────────
+  app.get('/api/network-config', async (req, res) => {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
+      res.status(403).json({ error: 'FORBIDDEN', reason: 'network config is only available from localhost' });
+      return;
+    }
+    const prefs = await readAppConfig(RUNTIME_DATA_DIR).catch(() => ({}));
+    const envHost = process.env.OD_BIND_HOST;
+    const envPort = process.env.OD_PORT ? Number(process.env.OD_PORT) : undefined;
+    const envAllowedHosts = parseAllowedHosts(process.env.OD_ALLOWED_HOSTS);
+    res.json({
+      bindHost: envHost ?? prefs.bindHost ?? '127.0.0.1',
+      port: envPort ?? prefs.port ?? 7456,
+      allowedHosts: envAllowedHosts.length > 0 ? envAllowedHosts : (prefs.allowedHosts ?? []),
+    });
+  });
+
+  app.put('/api/network-config', async (req, res) => {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
+      res.status(403).json({ error: 'FORBIDDEN', reason: 'network config changes are only available from localhost' });
+      return;
+    }
+    const { bindHost, port, allowedHosts } = req.body ?? {};
+    const validHosts = ['127.0.0.1', '0.0.0.0', '::1', 'localhost'];
+    const host = typeof bindHost === 'string' ? bindHost : '127.0.0.1';
+    const isValidIp = (h: string) => {
+      const parts = h.split('.').map(Number);
+      return parts.length === 4 && parts.every((p) => Number.isInteger(p) && p >= 0 && p <= 255);
+    };
+    if (!validHosts.includes(host) && !isValidIp(host)) {
+      res.status(400).json({ error: 'INVALID_HOST', reason: 'bindHost must be a valid IPv4 address' });
+      return;
+    }
+    if (port !== undefined && typeof port !== 'number') {
+      res.status(400).json({ error: 'INVALID_PORT', reason: 'port must be a number' });
+      return;
+    }
+    const portNum = typeof port === 'number' ? port : 7456;
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      res.status(400).json({ error: 'INVALID_PORT', reason: 'port must be an integer between 1 and 65535' });
+      return;
+    }
+    await writeAppConfig(RUNTIME_DATA_DIR, {
+      bindHost: host,
+      port: portNum,
+      allowedHosts: Array.isArray(allowedHosts) ? allowedHosts.filter((h: unknown) => typeof h === 'string') : [],
+    });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/restart', async (req, res) => {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
+      res.status(403).json({ error: 'FORBIDDEN', reason: 'restart is only available from localhost' });
+      return;
+    }
+    if (daemonShuttingDown) {
+      res.status(409).json({ error: 'ALREADY_SHUTTING_DOWN' });
+      return;
+    }
+    daemonShuttingDown = true;
+    res.json({ ok: true });
+    setTimeout(() => process.kill(process.pid, 'SIGTERM'), 150);
+  });
+
+  app.get('/api/auth/keys', async (req, res) => {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
+      res.status(403).json({ error: 'FORBIDDEN', reason: 'API key management is only available from localhost' });
+      return;
+    }
+    const keys = await listKeys(RUNTIME_DATA_DIR);
+    res.json({ keys });
+  });
+
+  app.post('/api/auth/keys', async (req, res) => {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
+      res.status(403).json({ error: 'FORBIDDEN', reason: 'API key management is only available from localhost' });
+      return;
+    }
+    const { label } = req.body ?? {};
+    const entry = await generateKey(RUNTIME_DATA_DIR, typeof label === 'string' ? label : '');
+    await refreshAuthEnabled();
+    clearAllSessions();
+    res.json(entry);
+  });
+
+  app.delete('/api/auth/keys/:id', async (req, res) => {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
+      res.status(403).json({ error: 'FORBIDDEN', reason: 'API key management is only available from localhost' });
+      return;
+    }
+    const removed = await revokeKey(RUNTIME_DATA_DIR, req.params.id);
+    if (!removed) {
+      res.status(404).json({ error: 'NOT_FOUND' });
+      return;
+    }
+    await refreshAuthEnabled();
+    clearAllSessions();
+    res.json({ ok: true });
+  });
+
+  // ── MCP key management (AES-256-GCM encrypted, UI-retrievable) ──
+
+  app.get('/api/mcp-keys', async (req, res) => {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
+      res.status(403).json({ error: 'FORBIDDEN', reason: 'MCP key management is only available from localhost' });
+      return;
+    }
+    const keys = await listMcpKeys(RUNTIME_DATA_DIR);
+    res.json({ keys });
+  });
+
+  app.post('/api/mcp-keys', async (req, res) => {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
+      res.status(403).json({ error: 'FORBIDDEN', reason: 'MCP key management is only available from localhost' });
+      return;
+    }
+    const { label } = req.body ?? {};
+    const entry = await generateMcpKey(RUNTIME_DATA_DIR, typeof label === 'string' ? label : '');
+    bustInstallInfoCache();
+    await refreshAuthEnabled();
+    clearAllSessions();
+    let shellEnvFile: string | null = null;
+    try {
+      const result = await setShellEnvVar('OD_MCP_TOKEN', entry.key);
+      shellEnvFile = result.file;
+    } catch (err) {
+      console.warn('[mcp-keys] shell profile update failed:', err);
+    }
+    res.json({ ...entry, shellEnvFile });
+  });
+
+  app.get('/api/mcp-keys/:id', async (req, res) => {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
+      res.status(403).json({ error: 'FORBIDDEN', reason: 'MCP key management is only available from localhost' });
+      return;
+    }
+    const revealed = await revealMcpKey(RUNTIME_DATA_DIR, req.params.id);
+    if (!revealed) {
+      res.status(404).json({ error: 'NOT_FOUND' });
+      return;
+    }
+    res.json({ id: req.params.id, ...revealed });
+  });
+
+  app.delete('/api/mcp-keys/:id', async (req, res) => {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
+      res.status(403).json({ error: 'FORBIDDEN', reason: 'MCP key management is only available from localhost' });
+      return;
+    }
+    const removed = await revokeMcpKey(RUNTIME_DATA_DIR, req.params.id);
+    if (!removed) {
+      res.status(404).json({ error: 'NOT_FOUND' });
+      return;
+    }
+    bustInstallInfoCache();
+    await refreshAuthEnabled();
+    clearAllSessions();
+    try { await setShellEnvVar('OD_MCP_TOKEN', ''); } catch { /* best-effort */ }
+    res.json({ ok: true });
   });
 
   app.get('/api/version', async (_req, res) => {
@@ -3440,7 +3855,7 @@ export async function startServer({
     sendLiveArtifactRouteError,
     createSseResponse,
     requireLocalDaemonRequest,
-    isLocalSameOrigin,
+    isLocalSameOrigin: (req: any, port?: any) => isLocalSameOrigin(req, port ?? resolvedPort, undefined, effectiveHost),
     resolvedPortRef,
   };
   const pathDeps = {
@@ -3626,8 +4041,32 @@ export async function startServer({
   registerMcpRoutes(app, {
     http: httpDeps,
     paths: pathDeps,
-    mcp: { pendingAuth: mcpPendingAuth, daemonUrlRef },
+    mcp: { pendingAuth: mcpPendingAuth, daemonUrlRef, authEnabledRef, effectiveHost },
   });
+
+  // Streamable HTTP MCP endpoint — remote agents connect here.
+  // Auth middleware already gates this path (not in PUBLIC_PATHS).
+  // Apply same-origin check as defense-in-depth: the endpoint is
+  // meant for programmatic clients with Bearer tokens, not browsers.
+  const mcpHttpHandler = createMcpHttpHandler(daemonUrlRef);
+  app.all('/mcp', (req, _res, next) => {
+    // Browsers send an Origin header on cross-origin POSTs. Programmatic
+    // HTTP clients (curl, agents, MCP SDK) typically do not. Reject
+    // browser cross-origin attempts; allow everything else.
+    const origin = req.headers.origin;
+    if (origin) {
+      try {
+        const url = new URL(origin);
+        if (url.host !== req.headers.host) {
+          _res.status(403).json({ error: 'cross-origin request rejected' });
+          return;
+        }
+      } catch { /* malformed Origin — let it through, auth will catch it */ }
+    }
+    next();
+  });
+  app.post('/mcp', mcpHttpHandler);
+  app.get('/mcp', mcpHttpHandler);
   // Project workspace
   registerActiveContextRoutes(app, {
     db,
@@ -7266,7 +7705,7 @@ export async function startServer({
   });
 
   app.get('/api/app-config', async (req, res) => {
-    if (!isLocalSameOrigin(req, resolvedPort)) {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
       return res.status(403).json({ error: 'cross-origin request rejected' });
     }
     try {
@@ -7280,7 +7719,7 @@ export async function startServer({
   });
 
   app.put('/api/app-config', async (req, res) => {
-    if (!isLocalSameOrigin(req, resolvedPort)) {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
       return res.status(403).json({ error: 'cross-origin request rejected' });
     }
     try {
@@ -7295,7 +7734,7 @@ export async function startServer({
   });
 
   app.get('/api/orbit/status', async (req, res) => {
-    if (!isLocalSameOrigin(req, resolvedPort)) {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
       return res.status(403).json({ error: 'cross-origin request rejected' });
     }
     try {
@@ -7308,7 +7747,7 @@ export async function startServer({
   });
 
   app.post('/api/orbit/run', async (req, res) => {
-    if (!isLocalSameOrigin(req, resolvedPort)) {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
       return res.status(403).json({ error: 'cross-origin request rejected' });
     }
     try {
@@ -7322,7 +7761,7 @@ export async function startServer({
 
   // Native OS folder picker dialog. Returns { path: string | null }.
   app.post('/api/dialog/open-folder', async (req, res) => {
-    if (!isLocalSameOrigin(req, resolvedPort)) {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
       return res.status(403).json({ error: 'cross-origin request rejected' });
     }
     try {
@@ -7336,7 +7775,7 @@ export async function startServer({
   });
 
   app.post('/api/projects/:id/media/generate', async (req, res) => {
-    if (!isLocalSameOrigin(req, resolvedPort)) {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
       return res.status(403).json({
         error:
           'cross-origin request rejected: media generation is restricted to the local UI / CLI',
@@ -7426,7 +7865,7 @@ export async function startServer({
   });
 
   app.post('/api/research/search', async (req, res) => {
-    if (!isLocalSameOrigin(req, resolvedPort)) {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
       return res.status(403).json({
         error:
           'cross-origin request rejected: research search is restricted to the local UI / CLI',
@@ -7462,7 +7901,7 @@ export async function startServer({
   });
 
   app.post('/api/media/tasks/:id/wait', async (req, res) => {
-    if (!isLocalSameOrigin(req, resolvedPort)) {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
       return res.status(403).json({ error: 'cross-origin request rejected' });
     }
     const taskId = req.params.id;
@@ -7501,7 +7940,7 @@ export async function startServer({
   });
 
   app.get('/api/projects/:id/media/tasks', (req, res) => {
-    if (!isLocalSameOrigin(req, resolvedPort)) {
+    if (!isLoopbackPeerAddress(effectivePeerFromReq(req))) {
       return res.status(403).json({ error: 'cross-origin request rejected' });
     }
     const projectId = req.params.id;
@@ -9934,7 +10373,7 @@ export async function startServer({
     };
     let server;
     try {
-      server = app.listen(port, host, () => {
+      server = app.listen(effectivePort, effectiveHost, () => {
         const address = server.address();
         // `address()` can in theory return `string | AddressInfo | null`. For
         // a TCP listener it's always `AddressInfo` with a `.port` — the guard
@@ -9954,7 +10393,7 @@ export async function startServer({
         // When binding to all interfaces report localhost for local callers;
         // when binding to a specific address (e.g. a Tailscale IP) report that
         // address so remote callers and the sidecar use the correct URL.
-        const reportHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+        const reportHost = effectiveHost === '0.0.0.0' || effectiveHost === '::' ? '127.0.0.1' : effectiveHost;
         const url = `http://${reportHost}:${resolvedPort}`;
         if (!returnServer) {
           console.log(`[od] daemon listening on ${url}`);

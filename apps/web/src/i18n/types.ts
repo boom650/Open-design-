@@ -49,6 +49,8 @@ export interface Dict {
   'common.notInstalled': string;
   'common.active': string;
   'common.offline': string;
+  'common.on': string;
+  'common.off': string;
   'common.selected': string;
   'common.create': string;
   'common.openPreview': string;
@@ -161,6 +163,39 @@ export interface Dict {
   'settings.languageHint': string;
   'settings.appearance': string;
   'settings.appearanceHint': string;
+  'settings.desktop': string;
+  'settings.desktopHint': string;
+  'settings.autoLaunch': string;
+  'settings.autoLaunchHint': string;
+  'settings.network': string;
+  'settings.networkHint': string;
+  'settings.networkRequiresDaemon': string;
+  'settings.networkWarning': string;
+  'settings.networkWarningHint': string;
+  'settings.bindHost': string;
+  'settings.bindHostHint': string;
+  'settings.port': string;
+  'settings.portHint': string;
+  'settings.allowedHosts': string;
+  'settings.allowedHostsHint': string;
+  'settings.apiKeys': string;
+  'settings.apiKeysHint': string;
+  'settings.revoke': string;
+  'settings.newApiKey': string;
+  'settings.newApiKeyHint': string;
+  'settings.keyLabel': string;
+  'settings.generateKey': string;
+  'settings.networkKeyRequired': string;
+  'settings.networkKeyRequiredHint': string;
+  'settings.generateAndSwitch': string;
+  'settings.networkNoKeysWarning': string;
+  'settings.networkNoKeysWarningHint': string;
+  'settings.networkRestartHint': string;
+  'settings.restartDaemon': string;
+  'settings.restartingDaemon': string;
+  'settings.restartFailed': string;
+  'settings.networkSaveError': string;
+  'settings.networkLoadError': string;
   'settings.themeSystem': string;
   'settings.themeLight': string;
   'settings.themeDark': string;
@@ -468,6 +503,7 @@ export interface Dict {
   'settings.mcpInstructionCli': string;
   'settings.mcpMethodToml': string;
   'settings.mcpInstructionCodex': string;
+  'settings.mcpInstructionGemini': string;
   'settings.mcpMethodOneClick': string;
   'settings.mcpInstructionCursor': string;
   'settings.mcpDeeplinkInstallCursor': string;
@@ -489,6 +525,21 @@ export interface Dict {
   'settings.mcpCapabilityPull': string;
   'settings.mcpCapabilityDefault': string;
   'settings.mcpRunningNote': string;
+  'settings.mcpTabLocal': string;
+  'settings.mcpTabRemote': string;
+  'settings.mcpInstallTypeAria': string;
+  'settings.mcpRemoteDisabled': string;
+
+  // MCP Keys
+  'settings.mcpKeysTitle': string;
+  'settings.mcpKeysEmpty': string;
+  'settings.mcpKeysReveal': string;
+  'settings.mcpKeysRevoke': string;
+  'settings.mcpKeysRevokeConfirm': string;
+  'settings.mcpKeysGenerate': string;
+  'settings.mcpKeysRotate': string;
+  'settings.mcpKeysShellEnv': string;
+  'settings.mcpKeysNetworkWarning': string;
 
   // Notifications (settings + system notifications)
   'settings.notifications': string;

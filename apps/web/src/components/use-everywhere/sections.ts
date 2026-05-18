@@ -158,10 +158,12 @@ export const GUIDE_SECTIONS: GuideSection[] = [
       'Auto-discovers the live daemon URL via the local IPC status socket when launched as a sidecar.',
       'Falls back to `--daemon-url http://127.0.0.1:<port>` for plain installs so the MCP process always finds a running daemon.',
       'Pins `OD_DATA_DIR` so the spawned MCP process writes to the same place the daemon already uses (avoids EPERM in packaged macOS app bundles).',
+      '`OD_MCP_TOKEN` is required when the daemon is network-exposed with authentication enabled (Settings → Network). Generate an MCP key in Settings → Network, then add it to the `env` block.',
+      'Env var interpolation varies by client — Cursor and Claude Code support `${OD_MCP_TOKEN}`, VS Code-based agents (Copilot Chat, Cline) use `${env:OD_MCP_TOKEN}`. See your client\'s MCP docs for the exact syntax.',
     ],
     snippets: [
       {
-        label: 'Generic MCP client config (works in Cursor, Claude Code, Codex, …)',
+        label: 'Generic MCP client config (Cursor, Claude Code, Codex, …)',
         language: 'json',
         body:
           '{\n' +
@@ -169,15 +171,32 @@ export const GUIDE_SECTIONS: GuideSection[] = [
           '    "open-design": {\n' +
           '      "command": "od",\n' +
           '      "args": ["mcp", "--daemon-url", "http://127.0.0.1:7456"],\n' +
-          '      "env": { "OD_DATA_DIR": "~/.open-design" }\n' +
+          '      "env": { "OD_MCP_TOKEN": "${OD_MCP_TOKEN}" }\n' +
           '    }\n' +
           '  }\n' +
           '}',
       },
       {
+        label: 'Env var interpolation by client',
+        language: 'text',
+        body:
+          'Cursor, Claude Code, Codex  → "${OD_MCP_TOKEN}"\n' +
+          'VS Code, Cline, Windsurf    → "${env:OD_MCP_TOKEN}"\n' +
+          'Antigravity, OpenCode       → set OD_MCP_TOKEN in shell (~/.zshrc)\n' +
+          '\n' +
+          'Config file locations:\n' +
+          '  Cursor   → .cursor/mcp.json (project) or ~/.cursor/mcp.json (global)\n' +
+          '  Claude   → claude_desktop_config.json (Claude app) or Claude Code settings\n' +
+          '  VS Code  → Settings → MCP servers (GUI)\n' +
+          '  Antigravity → ~/.antigravity/antigravity/config.json\n' +
+          '\n' +
+          'OD_MCP_TOKEN is only needed when the daemon has authentication enabled.\n' +
+          'Generate a key in Settings → Network → MCP keys.',
+      },
+      {
         label: 'Or: ask the daemon for the snippet tailored to your install',
         language: 'bash',
-        body: 'curl -s http://127.0.0.1:7456/api/mcp/install-info | jq',
+        body: 'curl -s -H "Authorization: Bearer $OD_API_KEY" \\\n  http://127.0.0.1:7456/api/mcp/install-info | jq',
       },
       {
         label: 'Live-artifacts MCP variant (read & refresh dashboards)',
@@ -186,7 +205,8 @@ export const GUIDE_SECTIONS: GuideSection[] = [
       },
     ],
     footer:
-      'In the Open Design app, open Settings → Integrations to copy a ' +
+      'In the Open Design app, open Settings → Network to generate an MCP key, ' +
+      'then add it to your client config. Open Settings → Integrations to copy a ' +
       'client-specific install command (Cursor, Claude Code, Antigravity, ' +
       'VS Code) instead of editing JSON by hand.',
   },
@@ -200,7 +220,8 @@ export const GUIDE_SECTIONS: GuideSection[] = [
       'your scripts. Streaming endpoints (chat turns, project runs) emit ' +
       'Server-Sent Events with the contract types in `@open-design/contracts`.',
     bullets: [
-      '`GET /api/health` — daemon liveness.',
+      '`GET /api/health` — daemon liveness (no auth required).',
+      'All other endpoints require `Authorization: Bearer <key>` when the daemon is network-exposed. Generate a key in Settings → Network.',
       '`GET /api/skills` and `GET /api/design-systems` — available registries.',
       '`GET /api/projects` and `POST /api/projects` — list and create projects (POST returns the project + first conversation).',
       '`GET /api/projects/:id/chat` — SSE stream of agent events for a conversation.',
@@ -209,15 +230,24 @@ export const GUIDE_SECTIONS: GuideSection[] = [
     ],
     snippets: [
       {
+        label: 'Set your API key (required when network-exposed)',
+        language: 'bash',
+        body: 'export OD_API_KEY="<paste-from-settings-network>"\n# Then use -H "Authorization: Bearer $OD_API_KEY" with every request',
+      },
+      {
         label: 'List installed skills (the agent will use these as templates)',
         language: 'bash',
-        body: 'curl -s http://127.0.0.1:7456/api/skills | jq \'.skills[0]\'',
+        body:
+          'curl -s \\\n' +
+          '  -H "Authorization: Bearer $OD_API_KEY" \\\n' +
+          "  http://127.0.0.1:7456/api/skills | jq '.skills[0]'",
       },
       {
         label: 'Create a project from a prompt (full server-side flow)',
         language: 'bash',
         body:
           'curl -s -X POST http://127.0.0.1:7456/api/projects \\\n' +
+          '  -H "Authorization: Bearer $OD_API_KEY" \\\n' +
           "  -H 'content-type: application/json' \\\n" +
           "  -d '{\n" +
           '    "name": "Hermes test run",\n' +
@@ -231,14 +261,18 @@ export const GUIDE_SECTIONS: GuideSection[] = [
         label: 'Stream a chat turn (SSE — each line is JSON-Lines compatible)',
         language: 'bash',
         body:
-          "curl -N \\\n  -H 'accept: text/event-stream' \\\n" +
+          "curl -N \\\n" +
+          '  -H "Authorization: Bearer $OD_API_KEY" \\\n' +
+          "  -H 'accept: text/event-stream' \\\n" +
           '  http://127.0.0.1:7456/api/projects/<projectId>/chat?conversationId=<convId>',
       },
     ],
     footer:
       'Pure TypeScript types for every request/response live in ' +
       '`@open-design/contracts` — import them in your script for full ' +
-      'autocomplete without wiring a generator.',
+      'autocomplete without wiring a generator. ' +
+      'The `Authorization: Bearer` header is only needed when the daemon ' +
+      'is bound to a non-loopback address (Settings → Network).',
   },
   {
     id: 'skills',
