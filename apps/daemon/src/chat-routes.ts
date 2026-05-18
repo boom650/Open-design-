@@ -650,6 +650,13 @@ export function registerChatRoutes(app: Express, ctx: RegisterChatRoutesDeps) {
     return '';
   };
 
+  const extractOpenAIFinishReason = (data: any) => {
+    const choices = data?.choices;
+    if (!Array.isArray(choices) || choices.length === 0) return '';
+    const first = choices[0];
+    return typeof first?.finish_reason === 'string' ? first.finish_reason : '';
+  };
+
   const extractStreamErrorMessage = (data: any) => {
     const err = data?.error;
     if (!err) return '';
@@ -668,6 +675,13 @@ export function registerChatRoutes(app: Express, ctx: RegisterChatRoutesDeps) {
     const parts = candidates[0]?.content?.parts;
     if (!Array.isArray(parts)) return '';
     return parts.map((part) => part?.text).filter((text) => typeof text === 'string').join('');
+  };
+
+  const extractGeminiFinishReason = (data: any) => {
+    const candidates = data?.candidates;
+    if (!Array.isArray(candidates) || candidates.length === 0) return '';
+    const reason = candidates[0]?.finishReason;
+    return typeof reason === 'string' ? reason : '';
   };
 
   const benignGeminiFinishReasons = new Set(['', 'STOP', 'MAX_TOKENS', 'FINISH_REASON_UNSPECIFIED']);
@@ -761,6 +775,7 @@ export function registerChatRoutes(app: Express, ctx: RegisterChatRoutesDeps) {
       }
 
       let ended = false;
+      let finishReason = '';
       await streamUpstreamSse(response, ({ event, data }: any) => {
         if (!data) return false;
         if (event === 'error' || data.type === 'error') {
@@ -772,8 +787,11 @@ export function registerChatRoutes(app: Express, ctx: RegisterChatRoutesDeps) {
         if (event === 'content_block_delta' && typeof data.delta?.text === 'string') {
           sse.send('delta', { delta: data.delta.text });
         }
+        if (event === 'message_delta' && typeof data.delta?.stop_reason === 'string') {
+          finishReason = data.delta.stop_reason;
+        }
         if (event === 'message_stop') {
-          sse.send('end', {});
+          sse.send('end', finishReason ? { finishReason } : {});
           ended = true;
           return true;
         }
@@ -858,9 +876,10 @@ export function registerChatRoutes(app: Express, ctx: RegisterChatRoutesDeps) {
       }
 
       let ended = false;
+      let finishReason = '';
       await streamUpstreamSse(response, ({ payload, data }: any) => {
         if (payload === '[DONE]') {
-          sse.send('end', {});
+          sse.send('end', finishReason ? { finishReason } : {});
           ended = true;
           return true;
         }
@@ -873,6 +892,8 @@ export function registerChatRoutes(app: Express, ctx: RegisterChatRoutesDeps) {
         }
         const delta = extractOpenAIText(data);
         if (delta) sse.send('delta', { delta });
+        const reason = extractOpenAIFinishReason(data);
+        if (reason) finishReason = reason;
         return false;
       });
       if (!ended) sse.send('end', {});
@@ -971,9 +992,10 @@ export function registerChatRoutes(app: Express, ctx: RegisterChatRoutesDeps) {
       }
 
       let ended = false;
+      let finishReason = '';
       await streamUpstreamSse(response, ({ payload: ssePayload, data }: any) => {
         if (ssePayload === '[DONE]') {
-          sse.send('end', {});
+          sse.send('end', finishReason ? { finishReason } : {});
           ended = true;
           return true;
         }
@@ -986,6 +1008,8 @@ export function registerChatRoutes(app: Express, ctx: RegisterChatRoutesDeps) {
         }
         const delta = extractOpenAIText(data);
         if (delta) sse.send('delta', { delta });
+        const reason = extractOpenAIFinishReason(data);
+        if (reason) finishReason = reason;
         return false;
       });
       if (!ended) sse.send('end', {});
@@ -1070,6 +1094,7 @@ export function registerChatRoutes(app: Express, ctx: RegisterChatRoutesDeps) {
       }
 
       let ended = false;
+      let finishReason = '';
       await streamUpstreamSse(response, ({ data }: any) => {
         if (!data) return false;
         const streamError = extractStreamErrorMessage(data);
@@ -1080,6 +1105,8 @@ export function registerChatRoutes(app: Express, ctx: RegisterChatRoutesDeps) {
         }
         const delta = extractGeminiText(data);
         if (delta) sse.send('delta', { delta });
+        const reason = extractGeminiFinishReason(data);
+        if (reason) finishReason = reason;
         const blockMessage = extractGeminiBlockMessage(data);
         if (blockMessage) {
           sendProxyError(sse, blockMessage, { details: data });
@@ -1088,7 +1115,7 @@ export function registerChatRoutes(app: Express, ctx: RegisterChatRoutesDeps) {
         }
         return false;
       });
-      if (!ended) sse.send('end', {});
+      if (!ended) sse.send('end', finishReason ? { finishReason } : {});
       sse.end();
     } catch (err: any) {
       console.error(`[proxy:google] internal error: ${err.message}`);
