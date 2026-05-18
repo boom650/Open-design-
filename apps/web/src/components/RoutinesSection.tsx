@@ -697,10 +697,23 @@ export function RoutinesSection({ onClose }: RoutinesSectionProps) {
 
       {loading ? (
         <div className="routines-empty">Loading…</div>
-      ) : routines.length === 0 ? (
+      ) : routines.length === 0 && !showForm ? (
         <div className="routines-empty">
           <strong>No routines yet.</strong>
-          <p>Click <em>New routine</em> to schedule an unattended agent run.</p>
+          <p>
+            Click{' '}
+            <button
+              type="button"
+              className="routines-empty-cta"
+              onClick={() => {
+                setForm(emptyForm());
+                setShowForm(true);
+              }}
+            >
+              New routine
+            </button>{' '}
+            to schedule an unattended agent run.
+          </p>
         </div>
       ) : (
         <ul className="routines-list">
