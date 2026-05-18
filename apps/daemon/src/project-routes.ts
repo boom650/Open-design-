@@ -4,6 +4,7 @@ import {
   type PluginManifest,
 } from '@open-design/contracts';
 import { createProjectArtifactFile } from './artifact-create.js';
+import { inferLegacyManifest } from './artifact-manifest.js';
 import { ArtifactRegressionError } from './artifact-stub-guard.js';
 import { listDesignSystems } from './design-systems.js';
 import {
@@ -1014,7 +1015,7 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
           const body = { file: meta };
           return res.json(body);
         }
-        const { name, content, encoding, artifactManifest, artifact, overwrite } = req.body || {};
+        const { name, content, encoding, artifactManifest, artifact, overwrite, inferManifestIfMissing } = req.body || {};
         if (typeof name !== 'string' || typeof content !== 'string') {
           return sendApiError(
             res,
@@ -1037,6 +1038,18 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
             );
           }
         }
+        // Opt-in inline manifest inference. Callers that are writing on
+        // behalf of an agent-driven artifact promote (where the renderer
+        // expects a sidecar) set `inferManifestIfMissing: true` so that a
+        // missing manifest falls back to extension-based inference. UI
+        // manual saves (paste / FileViewer re-save) leave the flag unset
+        // and never produce inferred sidecars — that's what keeps the
+        // generic write route safe for non-artifact files.
+        const effectiveManifest = artifactManifest != null
+          ? artifactManifest
+          : (artifact !== true && inferManifestIfMissing === true
+              ? inferLegacyManifest(name)
+              : null);
         const buf =
           encoding === 'base64'
             ? Buffer.from(content, 'base64')
@@ -1055,7 +1068,7 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
               name,
               buf,
               {
-                artifactManifest,
+                artifactManifest: effectiveManifest,
                 ...(overwrite === false ? { overwrite: false } : {}),
               },
               uploadProject?.metadata,
