@@ -1,0 +1,138 @@
+// @vitest-environment jsdom
+
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { DesignSystemsTab } from '../../src/components/DesignSystemsTab';
+import type { DesignSystemSummary } from '../../src/types';
+
+// DesignSystemCard lazy-loads its showcase iframe through an
+// IntersectionObserver; an idle observer keeps thumbnails (and the
+// registry fetch) out of the way so the tests only exercise filtering.
+vi.mock('../../src/providers/registry', () => ({
+  fetchDesignSystemShowcase: vi.fn(async () => null),
+}));
+
+const originalIntersectionObserver = globalThis.IntersectionObserver;
+
+class IdleIntersectionObserver {
+  observe() {}
+  disconnect() {}
+  unobserve() {}
+}
+
+beforeEach(() => {
+  globalThis.IntersectionObserver =
+    IdleIntersectionObserver as unknown as typeof IntersectionObserver;
+});
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+  globalThis.IntersectionObserver = originalIntersectionObserver;
+});
+
+function ds(
+  overrides: Partial<DesignSystemSummary> & Pick<DesignSystemSummary, 'id' | 'title'>,
+): DesignSystemSummary {
+  return {
+    id: overrides.id,
+    title: overrides.title,
+    category: overrides.category ?? 'Uncategorized',
+    summary: overrides.summary ?? `${overrides.title} summary`,
+    surface: overrides.surface ?? 'web',
+  };
+}
+
+// Two style categories, each spanning more than one surface, so a style
+// filter genuinely narrows every surface count.
+//   Retro:  web x2, image x1   Social: web x1, image x1
+const systems: DesignSystemSummary[] = [
+  ds({ id: 'retro-web-1', title: 'Retro Web One', category: 'Retro', surface: 'web' }),
+  ds({ id: 'retro-web-2', title: 'Retro Web Two', category: 'Retro', surface: 'web' }),
+  ds({ id: 'retro-img-1', title: 'Retro Image One', category: 'Retro', surface: 'image' }),
+  ds({ id: 'social-web-1', title: 'Social Web One', category: 'Social', surface: 'web' }),
+  ds({ id: 'social-img-1', title: 'Social Image One', category: 'Social', surface: 'image' }),
+];
+
+function renderTab(items: DesignSystemSummary[] = systems) {
+  return render(
+    <DesignSystemsTab
+      systems={items}
+      selectedId={null}
+      onSelect={vi.fn()}
+      onPreview={vi.fn()}
+    />,
+  );
+}
+
+// The surface pill renders its label and a `.filter-pill-count` span; read
+// the count back by the visible label so assertions describe the UI.
+function surfacePillCount(label: string): string | null {
+  for (const pill of screen.getAllByRole('tab')) {
+    const countEl = pill.querySelector('.filter-pill-count');
+    const labelText = (pill.textContent ?? '').replace(countEl?.textContent ?? '', '');
+    if (labelText === label) return countEl?.textContent ?? null;
+  }
+  return null;
+}
+
+function selectCategory(value: string) {
+  fireEvent.change(screen.getByRole('combobox'), { target: { value } });
+}
+
+describe('DesignSystemsTab surface filtering', () => {
+  it('scopes surface pill counts to the selected style category', () => {
+    // Regression: nexu-io/open-design#2062 — surface chips kept showing the
+    // unfiltered totals after a style category was applied. The counts must
+    // describe the filtered result set, otherwise "All 149 / Web 149" is a
+    // lie about what the user is looking at.
+    renderTab();
+
+    expect(surfacePillCount('All')).toBe('5');
+    expect(surfacePillCount('Web')).toBe('3');
+    expect(surfacePillCount('Image')).toBe('2');
+
+    selectCategory('Retro');
+
+    expect(surfacePillCount('All')).toBe('3');
+    expect(surfacePillCount('Web')).toBe('2');
+    expect(surfacePillCount('Image')).toBe('1');
+  });
+
+  it('keeps the style category when a surface chip refines within it', () => {
+    // Regression: nexu-io/open-design#2062 — clicking a surface chip reset
+    // the style category to "All", discarding the user's filter instead of
+    // refining inside it. The category survives when it still has matches
+    // for the chosen surface.
+    renderTab();
+    selectCategory('Retro');
+
+    fireEvent.click(screen.getByRole('tab', { name: /^Web/ }));
+
+    expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('Retro');
+    expect(screen.getByText('Retro Web One')).toBeTruthy();
+    expect(screen.getByText('Retro Web Two')).toBeTruthy();
+    // A web system from a different category must not leak back in.
+    expect(screen.queryByText('Social Web One')).toBeNull();
+  });
+
+  it('hides a surface chip that has no systems in the selected style category', () => {
+    // Consequence of the #2062 fix: a chip whose count drops to zero for the
+    // active style category falls away, the same way a globally-empty
+    // surface already does — so a chip never advertises an empty result set.
+    const webOnlyCategory: DesignSystemSummary[] = [
+      ds({ id: 'tools-web-1', title: 'Tools Web One', category: 'Tools', surface: 'web' }),
+      ds({ id: 'retro-web-1', title: 'Retro Web One', category: 'Retro', surface: 'web' }),
+      ds({ id: 'retro-img-1', title: 'Retro Image One', category: 'Retro', surface: 'image' }),
+    ];
+    renderTab(webOnlyCategory);
+    expect(screen.queryByRole('tab', { name: /^Image/ })).not.toBeNull();
+
+    selectCategory('Tools');
+
+    // Tools has only web systems, so the Image chip no longer applies.
+    expect(screen.queryByRole('tab', { name: /^Image/ })).toBeNull();
+    expect(surfacePillCount('Web')).toBe('1');
+  });
+});
