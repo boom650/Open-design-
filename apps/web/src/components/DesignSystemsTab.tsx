@@ -57,7 +57,10 @@ export function DesignSystemsTab({ systems, selectedId, onSelect, onPreview }: P
     [systems, surfaceFilter],
   );
 
-  const surfaceCounts = useMemo(() => {
+  // Total systems per surface, ignoring every active filter. Drives the
+  // "this surface is now empty" fallback below — that guard must react to
+  // the catalog itself, not to a transient style/search filter.
+  const surfaceTotals = useMemo(() => {
     const counts: Record<SurfaceFilter, number> = { all: systems.length, web: 0, image: 0, video: 0, audio: 0 };
     for (const s of systems) counts[surfaceOf(s)]++;
     return counts;
@@ -76,17 +79,21 @@ export function DesignSystemsTab({ systems, selectedId, onSelect, onPreview }: P
   // If the currently selected surface has zero items, fall back to 'all'.
   // If the current category is no longer present in the filtered list, fall back to 'All'.
   useEffect(() => {
-    if (surfaceFilter !== 'all' && surfaceCounts[surfaceFilter] === 0) {
+    if (surfaceFilter !== 'all' && surfaceTotals[surfaceFilter] === 0) {
       setSurfaceFilter('all');
       setCategory('All');
     } else if (category !== 'All' && !categories.includes(category)) {
       setCategory('All');
     }
-  }, [systems, surfaceFilter, surfaceCounts, category, categories]);
+  }, [systems, surfaceFilter, surfaceTotals, category, categories]);
 
-  const filtered = useMemo(() => {
+  // Systems matching the active style category and search text, before the
+  // surface filter is applied. Both the surface pill counts and the visible
+  // grid derive from this so a surface chip always reports its own result
+  // set rather than the unfiltered catalog total.
+  const queryScoped = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    return surfaceScoped.filter((s) => {
+    return systems.filter((s) => {
       if (category !== 'All' && (s.category || 'Uncategorized') !== category) return false;
       if (!q) return true;
       const summary = localizeDesignSystemSummary(locale, s).toLowerCase();
@@ -101,7 +108,22 @@ export function DesignSystemsTab({ systems, selectedId, onSelect, onPreview }: P
         categoryLabel.includes(q)
       );
     });
-  }, [surfaceScoped, filter, category, locale]);
+  }, [systems, filter, category, locale]);
+
+  const surfaceCounts = useMemo(() => {
+    const counts: Record<SurfaceFilter, number> = {
+      all: queryScoped.length, web: 0, image: 0, video: 0, audio: 0,
+    };
+    for (const s of queryScoped) counts[surfaceOf(s)]++;
+    return counts;
+  }, [queryScoped]);
+
+  const filtered = useMemo(
+    () => surfaceFilter === 'all'
+      ? queryScoped
+      : queryScoped.filter((s) => surfaceOf(s) === surfaceFilter),
+    [queryScoped, surfaceFilter],
+  );
 
   // Category metadata is authored in English; keep raw values in state for
   // filtering while localizing the visible labels for the current UI locale.
@@ -150,10 +172,7 @@ export function DesignSystemsTab({ systems, selectedId, onSelect, onPreview }: P
             role="tab"
             aria-selected={surfaceFilter === p.value}
             className={`filter-pill ${surfaceFilter === p.value ? 'active' : ''}`}
-            onClick={() => {
-              setSurfaceFilter(p.value);
-              setCategory('All');
-            }}
+            onClick={() => setSurfaceFilter(p.value)}
           >
             {t(p.labelKey)}
             <span className="filter-pill-count">{surfaceCounts[p.value]}</span>
