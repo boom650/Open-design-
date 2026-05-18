@@ -14,6 +14,7 @@ const buildTargets = [
   "packages/sidecar-proto",
   "packages/sidecar",
   "packages/platform",
+  "apps/daemon",
   "tools/dev",
   "tools/pack",
   "tools/pr",
