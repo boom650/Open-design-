@@ -55,6 +55,21 @@ function renderSkillsSection(skills: SkillSummary[]) {
         headers: { 'content-type': 'application/json' },
       });
     }
+    if (url === '/api/skills/import' && init?.method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          skill: makeSkill({
+            id: 'Custom Skill',
+            name: 'Custom Skill',
+            source: 'user',
+          }),
+        }),
+        {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        },
+      );
+    }
     return new Response(JSON.stringify({}), { status: 404 });
   }) as typeof fetch;
 
@@ -154,5 +169,92 @@ describe('SkillsSection', () => {
 
     expect(within(row).queryByTestId('skills-edit-builtin-warning')).toBeNull();
     expect(await within(row).findByTestId('skills-edit-form')).toBeTruthy();
+  });
+
+  it('includes selected side files when creating a skill', async () => {
+    const { fetchMock } = renderSkillsSection([]);
+
+    fireEvent.click(await screen.findByTestId('skills-new'));
+    const form = await screen.findByTestId('skills-create-form');
+
+    fireEvent.change(within(form).getByLabelText('Name'), {
+      target: { value: 'Custom Skill' },
+    });
+    fireEvent.change(within(form).getByLabelText('SKILL.md body'), {
+      target: { value: '# Custom Skill\n\nUse the reference.' },
+    });
+    const binaryAsset = new Uint8Array([0x00, 0x9f, 0x92, 0x96, 0xff]);
+    fireEvent.change(within(form).getByTestId('skills-file-input'), {
+      target: {
+        files: [
+          new File([binaryAsset], 'pixel.bin', {
+            type: 'application/octet-stream',
+          }),
+        ],
+      },
+    });
+
+    await within(form).findByText('pixel.bin');
+    fireEvent.click(within(form).getByTestId('skills-save'));
+
+    await waitFor(() => {
+      const createCall = fetchMock.mock.calls.find(
+        ([url, init]) =>
+          url === '/api/skills/import' && init?.method === 'POST',
+      );
+      expect(createCall).toBeTruthy();
+      const payload = JSON.parse(String(createCall?.[1]?.body));
+      expect(payload.files).toEqual([
+        {
+          path: 'pixel.bin',
+          content: 'AJ+Slv8=',
+          encoding: 'base64',
+        },
+      ]);
+    });
+  });
+
+  it('preserves nested side-file paths from folder selection', async () => {
+    const { fetchMock } = renderSkillsSection([]);
+
+    fireEvent.click(await screen.findByTestId('skills-new'));
+    const form = await screen.findByTestId('skills-create-form');
+
+    fireEvent.change(within(form).getByLabelText('Name'), {
+      target: { value: 'Folder Skill' },
+    });
+    fireEvent.change(within(form).getByLabelText('SKILL.md body'), {
+      target: { value: '# Folder Skill\n\nUse nested references.' },
+    });
+
+    const nestedFile = new File(['# Checklist'], 'checklist.md', {
+      type: 'text/markdown',
+    });
+    Object.defineProperty(nestedFile, 'webkitRelativePath', {
+      value: 'references/checklist.md',
+    });
+
+    fireEvent.change(within(form).getByTestId('skills-folder-input'), {
+      target: { files: [nestedFile] },
+    });
+
+    await within(form).findByText('references/checklist.md');
+    fireEvent.click(within(form).getByTestId('skills-save'));
+
+    await waitFor(() => {
+      const createCall = fetchMock.mock.calls.find(
+        ([url, init]) =>
+          url === '/api/skills/import' && init?.method === 'POST',
+      );
+      expect(createCall).toBeTruthy();
+      const payload = JSON.parse(String(createCall?.[1]?.body));
+      expect(payload.files).toEqual([
+        {
+          path: 'references/checklist.md',
+          content: 'IyBDaGVja2xpc3Q=',
+          encoding: 'base64',
+        },
+      ]);
+    });
   });
 });
