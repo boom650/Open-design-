@@ -8404,8 +8404,8 @@ export async function startServer({
     // `oauthTokensForSpawn` here for the Claude `.mcp.json` write +
     // ACP merge so we don't pay for a second filesystem read.
     //
-    // Claude Code: write `.mcp.json` to the daemon-managed project cwd before
-    // spawn so Claude Code auto-loads the user's external MCP servers. Strict
+    // Claude Code / CodeBuddy Code: write `.mcp.json` to the daemon-managed project cwd before
+    // spawn so the CLI auto-loads the user's external MCP servers. Strict
     // gating is essential here:
     //   - cwd must be set (no project → no `.mcp.json` write).
     //   - cwd must live UNDER PROJECTS_DIR. We never write to a git-linked
@@ -8414,7 +8414,7 @@ export async function startServer({
     // We also unlink a stale `.mcp.json` we previously wrote when the user has
     // since disabled all servers, so removing a server actually takes effect
     // on the next run.
-    if (def.id === 'claude' && isManagedProjectCwd(cwd, PROJECTS_DIR)) {
+    if ((def.id === 'claude' || def.id === 'codebuddy') && isManagedProjectCwd(cwd, PROJECTS_DIR)) {
       {
         const target = path.join(cwd, '.mcp.json');
         if (enabledExternalMcp.length > 0) {
