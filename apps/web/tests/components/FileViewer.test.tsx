@@ -116,6 +116,15 @@ describe('FileViewer preview scale', () => {
 
     expect(dockedCanvas).toEqual({ width: 520, height: 652 });
   });
+
+  it('fits non-desktop board previews against the inner canvas without subtracting viewport padding again', () => {
+    const dockedCanvas = commentPreviewCanvasSize(
+      { width: 900, height: 700 },
+      { boardMode: true, sidePanelCollapsed: false, viewport: 'tablet' },
+    );
+
+    expect(effectivePreviewScale('tablet', 1, dockedCanvas, { canvasPadding: 0 })).toBeCloseTo(652 / 1180);
+  });
 });
 
 describe('FileViewer JSON artifacts', () => {
