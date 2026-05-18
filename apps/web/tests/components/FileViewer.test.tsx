@@ -1375,6 +1375,27 @@ describe('FileViewer tweaks toolbar', () => {
     );
   });
 
+  it('docks the comment side panel outside the clickable preview canvas', () => {
+    render(
+      <FileViewer
+        projectId="project-1"
+        projectKind="prototype"
+        file={htmlPreviewFile()}
+        liveHtml='<html><body><main data-od-id="hero">Hero</main></body></html>'
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('board-mode-toggle'));
+
+    const canvas = screen.getByTestId('comment-preview-canvas');
+    const dock = screen.getByTestId('comment-side-dock');
+    const panel = screen.getByTestId('comment-side-panel');
+
+    expect(canvas.contains(screen.getByTestId('artifact-preview-frame'))).toBe(true);
+    expect(dock.contains(panel)).toBe(true);
+    expect(canvas.contains(panel)).toBe(false);
+  });
+
   it('keeps saved comment marker numbers aligned with the side panel order', () => {
     const olderComment: PreviewComment = {
       id: 'comment-older',
