@@ -86,6 +86,12 @@ describe('renderMarkdown', () => {
     expect(out).not.toContain('Intro paragraph\n| a');
   });
 
+  it('does not promote mismatched header and separator widths to a table', () => {
+    const md = ['A | B', '---'].join('\n');
+    const out = html(md);
+    expect(out).not.toContain('<table');
+  });
+
   it('does not promote a stray pipe-containing line to a table', () => {
     const out = html('Just a line with a | pipe.');
     expect(out).not.toContain('<table');
@@ -104,5 +110,18 @@ describe('renderMarkdown', () => {
     // not have introduced a phantom third column.
     const bodyTd = (out.match(/<tbody>[\s\S]*<\/tbody>/)?.[0] ?? '').match(/<td/g) ?? [];
     expect(bodyTd.length).toBe(2);
+  });
+
+  it('keeps hard line breaks inside plain paragraphs', () => {
+    const out = html('first line\nsecond line');
+    expect(out).toContain('<p class="md-p">first line<br/>second line</p>');
+  });
+
+  it('keeps hard breaks and still starts a table on the next line', () => {
+    const md = ['first line', 'second line', '| a | b |', '|---|---|', '| 1 | 2 |'].join('\n');
+    const out = html(md);
+    expect(out).toContain('first line<br/>second line');
+    expect(out).toContain('<div class="md-table-wrap">');
+    expect(out).toContain('<table class="md-table">');
   });
 });

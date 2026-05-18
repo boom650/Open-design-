@@ -126,6 +126,12 @@ describe('renderMarkdownToSafeHtml', () => {
     expect(out).toContain('<div class="md-table-wrap"><table class="md-table">');
   });
 
+  it('does not promote mismatched header and separator widths to a table', () => {
+    const md = ['A | B', '---'].join('\n');
+    const out = renderMarkdownToSafeHtml(md);
+    expect(out).not.toContain('<table');
+  });
+
   it('does not promote a stray pipe-containing paragraph to a table', () => {
     const md = 'Just a line with a | pipe in it.';
     const out = renderMarkdownToSafeHtml(md);
@@ -134,10 +140,7 @@ describe('renderMarkdownToSafeHtml', () => {
   });
 
   it('treats pipes inside a backtick code span as cell content, not column boundaries', () => {
-    // Common TypeScript-style union-type cell — the `|` between `"ready"`
-    // and `"done"` lives inside the backtick code span and must not split
-    // the cell. Without this, the row collapses from 2 columns to 3.
-    const md = ['| status | type |', '|---|---|', '| ok | `"ready" \| "done"` |'].join('\n');
+    const md = ['| status | type |', '|---|---|', '| ok | `"ready" | "done"` |'].join('\n');
     const out = renderMarkdownToSafeHtml(md);
     expect(out).toContain('<tr><td>ok</td><td><code>&quot;ready&quot; | &quot;done&quot;</code></td></tr>');
   });

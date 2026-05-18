@@ -63,14 +63,14 @@ function headingLevel(line: string): number {
   return m?.[1]?.length ?? 0;
 }
 
-type Align = 'left' | 'right' | 'center' | null;
+type TableAlign = 'left' | 'right' | 'center' | null;
 
 function splitCells(line: string): string[] {
   // Walk char-by-char so we can respect three GFM cell-content rules without
   // any placeholder substitution:
   //   - `\|` resolves to a literal `|` inside the current cell.
   //   - A `|` inside a backtick code span is cell content, not a column
-  //     boundary (handles cells like `| status | `a | b` |`).
+  //     boundary (handles cells like `` | status | `a | b` | ``).
   //   - A single optional leading `|` and unescaped trailing `|` are row
   //     terminators, not empty cells.
   // Placeholder-based escaping was rejected in review for two reasons: a
@@ -106,11 +106,11 @@ function splitCells(line: string): string[] {
   return cells;
 }
 
-function parseAlignRow(line: string): Align[] | null {
+function parseTableAlignRow(line: string): TableAlign[] | null {
   if (!line.includes('|')) return null;
   const cells = splitCells(line);
   if (cells.length === 0) return null;
-  const aligns: Align[] = [];
+  const aligns: TableAlign[] = [];
   for (const cell of cells) {
     if (!/^:?-{1,}:?$/.test(cell)) return null;
     const left = cell.startsWith(':');
@@ -120,15 +120,17 @@ function parseAlignRow(line: string): Align[] | null {
   return aligns;
 }
 
-function isTableStart(lines: string[], i: number): boolean {
+function isTableStartAt(lines: string[], i: number): boolean {
   const header = lines[i];
   const sep = lines[i + 1];
   if (header === undefined || sep === undefined) return false;
   if (!header.includes('|')) return false;
-  return parseAlignRow(sep) !== null;
+  const headerCells = splitCells(header);
+  const aligns = parseTableAlignRow(sep);
+  return aligns !== null && headerCells.length === aligns.length;
 }
 
-function alignAttr(align: Align): string {
+function alignAttr(align: TableAlign): string {
   return align === null ? '' : ` style="text-align:${align}"`;
 }
 
@@ -165,6 +167,37 @@ export function renderMarkdownToSafeHtml(markdown: string): string {
       continue;
     }
 
+    if (isTableStartAt(lines, i)) {
+      const header = lines[i] as string;
+      const sep = lines[i + 1] as string;
+      const aligns = parseTableAlignRow(sep) as TableAlign[];
+      const headers = splitCells(header);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length) {
+        const row = lines[i];
+        if (row === undefined || row.trim() === '' || !row.includes('|')) break;
+        rows.push(splitCells(row));
+        i++;
+      }
+      const columnCount = Math.max(headers.length, aligns.length, ...rows.map((row) => row.length));
+      let tableHtml = '<div class="md-table-wrap"><table class="md-table"><thead><tr>';
+      for (let col = 0; col < columnCount; col++) {
+        tableHtml += `<th${alignAttr(aligns[col] ?? null)}>${formatInline(headers[col] ?? '')}</th>`;
+      }
+      tableHtml += '</tr></thead><tbody>';
+      for (const row of rows) {
+        tableHtml += '<tr>';
+        for (let col = 0; col < columnCount; col++) {
+          tableHtml += `<td${alignAttr(aligns[col] ?? null)}>${formatInline(row[col] ?? '')}</td>`;
+        }
+        tableHtml += '</tr>';
+      }
+      tableHtml += '</tbody></table></div>';
+      out.push(tableHtml);
+      continue;
+    }
+
     const h = headingLevel(line);
     if (h > 0) {
       out.push(`<h${h}>${formatInline(line.replace(/^#{1,6}\s+/, ''))}</h${h}>`);
@@ -184,79 +217,40 @@ export function renderMarkdownToSafeHtml(markdown: string): string {
       continue;
     }
 
-    if (/^\s*[-*]\s+/.test(line)) {
+    if (/^\s*[-*+]\s+/.test(line)) {
       const items: string[] = [];
-      while (i < lines.length) {
-        const itemLine = lines[i];
-        if (itemLine === undefined || !/^\s*[-*]\s+/.test(itemLine)) break;
-        items.push(`<li>${formatInline(itemLine.replace(/^\s*[-*]\s+/, ''))}</li>`);
-        i += 1;
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i] ?? '')) {
+        items.push((lines[i] ?? '').replace(/^\s*[-*+]\s+/, ''));
+        i++;
       }
-      out.push(`<ul>${items.join('')}</ul>`);
-      continue;
-    }
-
-    if (isTableStart(lines, i)) {
-      const header = lines[i] as string;
-      const sep = lines[i + 1] as string;
-      const aligns = parseAlignRow(sep) as Align[];
-      const headers = splitCells(header);
-      i += 2;
-      const bodyRows: string[][] = [];
-      while (i < lines.length) {
-        const row = lines[i];
-        if (row === undefined || row.trim() === '' || !row.includes('|')) break;
-        bodyRows.push(splitCells(row));
-        i += 1;
-      }
-      const headHtml = headers
-        .map((cell, idx) => `<th${alignAttr(aligns[idx] ?? null)}>${formatInline(cell)}</th>`)
-        .join('');
-      const bodyHtml = bodyRows
-        .map((row) => {
-          const cells = row
-            .slice(0, headers.length)
-            .map((cell, idx) => `<td${alignAttr(aligns[idx] ?? null)}>${formatInline(cell)}</td>`)
-            .join('');
-          const missing = Math.max(0, headers.length - row.length);
-          const pad = Array.from({ length: missing }, (_, idx) => `<td${alignAttr(aligns[row.length + idx] ?? null)}></td>`).join('');
-          return `<tr>${cells}${pad}</tr>`;
-        })
-        .join('');
-      out.push(`<div class="md-table-wrap"><table class="md-table"><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`);
+      out.push(`<ul>${items.map((item) => `<li>${formatInline(item)}</li>`).join('')}</ul>`);
       continue;
     }
 
     if (/^\s*\d+\.\s+/.test(line)) {
       const items: string[] = [];
-      while (i < lines.length) {
-        const itemLine = lines[i];
-        if (itemLine === undefined || !/^\s*\d+\.\s+/.test(itemLine)) break;
-        items.push(`<li>${formatInline(itemLine.replace(/^\s*\d+\.\s+/, ''))}</li>`);
-        i += 1;
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i] ?? '')) {
+        items.push((lines[i] ?? '').replace(/^\s*\d+\.\s+/, ''));
+        i++;
       }
-      out.push(`<ol>${items.join('')}</ol>`);
+      out.push(`<ol>${items.map((item) => `<li>${formatInline(item)}</li>`).join('')}</ol>`);
       continue;
     }
 
-    const para: string[] = [];
+    const buf: string[] = [line];
+    i++;
     while (i < lines.length) {
-      const paraLine = lines[i];
-      if (paraLine === undefined || /^\s*$/.test(paraLine)) break;
-      if (
-        /^```/.test(paraLine) ||
-        headingLevel(paraLine) > 0 ||
-        /^>\s?/.test(paraLine) ||
-        /^\s*[-*]\s+/.test(paraLine) ||
-        /^\s*\d+\.\s+/.test(paraLine) ||
-        isTableStart(lines, i)
-      ) {
-        break;
-      }
-      para.push(paraLine);
-      i += 1;
+      const next = lines[i] ?? '';
+      if (next.trim() === '') break;
+      if (/^```/.test(next)) break;
+      if (/^#{1,6}\s+/.test(next)) break;
+      if (/^\s*[-*+]\s+/.test(next)) break;
+      if (/^\s*\d+\.\s+/.test(next)) break;
+      if (isTableStartAt(lines, i)) break;
+      buf.push(next);
+      i++;
     }
-    out.push(`<p>${formatInline(para.join(' '))}</p>`);
+    out.push(`<p>${formatInline(buf.join(' '))}</p>`);
   }
 
   return out.join('\n');

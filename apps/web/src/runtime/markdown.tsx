@@ -29,8 +29,8 @@ type Block =
   | { kind: 'h'; level: 1 | 2 | 3 | 4; text: string }
   | { kind: 'ul'; items: string[] }
   | { kind: 'ol'; items: string[] }
-  | { kind: 'code'; lang: string | null; body: string }
   | { kind: 'table'; aligns: TableAlign[]; headers: string[]; rows: string[][] }
+  | { kind: 'code'; lang: string | null; body: string }
   | { kind: 'hr' };
 
 function splitTableCells(line: string): string[] {
@@ -69,9 +69,6 @@ function splitTableCells(line: string): string[] {
     }
     cur += ch;
   }
-  // A trailing unescaped `|` leaves `cur` empty — that's a row terminator,
-  // not a final empty cell. Anything else (content after the last `|`, or a
-  // row with no pipes at all) gets pushed.
   const tail = cur.trim();
   if (cells.length === 0 || tail !== '') cells.push(tail);
   return cells;
@@ -96,7 +93,9 @@ function isTableStartAt(lines: string[], i: number): boolean {
   const sep = lines[i + 1];
   if (header === undefined || sep === undefined) return false;
   if (!header.includes('|')) return false;
-  return parseTableAlignRow(sep) !== null;
+  const headerCells = splitTableCells(header);
+  const aligns = parseTableAlignRow(sep);
+  return aligns !== null && headerCells.length === aligns.length;
 }
 
 function parseBlocks(input: string): Block[] {
@@ -124,6 +123,23 @@ function parseBlocks(input: string): Block[] {
       out.push({ kind: 'code', lang, body: buf.join('\n') });
       continue;
     }
+    // Table.
+    if (isTableStartAt(lines, i)) {
+      const header = lines[i] as string;
+      const sep = lines[i + 1] as string;
+      const aligns = parseTableAlignRow(sep) as TableAlign[];
+      const headers = splitTableCells(header);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length) {
+        const row = lines[i];
+        if (row === undefined || row.trim() === '' || !row.includes('|')) break;
+        rows.push(splitTableCells(row));
+        i++;
+      }
+      out.push({ kind: 'table', aligns, headers, rows });
+      continue;
+    }
     // ATX heading.
     const heading = /^(#{1,4})\s+(.*\S)\s*$/.exec(line);
     if (heading) {
@@ -148,23 +164,6 @@ function parseBlocks(input: string): Block[] {
       out.push({ kind: 'ul', items });
       continue;
     }
-    // GFM pipe table: header row + alignment row + body rows.
-    if (isTableStartAt(lines, i)) {
-      const header = lines[i] as string;
-      const sep = lines[i + 1] as string;
-      const aligns = parseTableAlignRow(sep) as TableAlign[];
-      const headers = splitTableCells(header);
-      i += 2;
-      const rows: string[][] = [];
-      while (i < lines.length) {
-        const row = lines[i];
-        if (row === undefined || row.trim() === '' || !row.includes('|')) break;
-        rows.push(splitTableCells(row));
-        i++;
-      }
-      out.push({ kind: 'table', aligns, headers, rows });
-      continue;
-    }
     // Ordered list.
     if (/^\s*\d+\.\s+/.test(line)) {
       const items: string[] = [];
@@ -182,7 +181,7 @@ function parseBlocks(input: string): Block[] {
       const next = lines[i] ?? '';
       if (next.trim() === '') break;
       if (/^```/.test(next)) break;
-      if (/^#{1,4}\s+/.test(next)) break;
+      if (/^(#{1,4})\s+/.test(next)) break;
       if (/^\s*[-*+]\s+/.test(next)) break;
       if (/^\s*\d+\.\s+/.test(next)) break;
       if (isTableStartAt(lines, i)) break;
@@ -220,40 +219,40 @@ function renderBlock(block: Block, key: number): ReactNode {
       </ol>
     );
   }
-  if (block.kind === 'code') {
-    return (
-      <pre key={key} className="md-code">
-        <code data-lang={block.lang ?? undefined}>{block.body}</code>
-      </pre>
-    );
-  }
   if (block.kind === 'table') {
-    const { aligns, headers, rows } = block;
-    const cellStyle = (idx: number): { textAlign: 'left' | 'right' | 'center' } | undefined => {
-      const a = aligns[idx];
-      return a ? { textAlign: a } : undefined;
-    };
+    const columnCount = Math.max(block.headers.length, block.aligns.length, ...block.rows.map((row) => row.length));
     return (
       <div key={key} className="md-table-wrap">
         <table className="md-table">
           <thead>
             <tr>
-              {headers.map((cell, idx) => (
-                <th key={idx} style={cellStyle(idx)}>{renderInline(cell)}</th>
+              {Array.from({ length: columnCount }, (_v, i) => (
+                <th key={i} style={block.aligns[i] ? { textAlign: block.aligns[i] } : undefined}>
+                  {renderInline(block.headers[i] ?? '')}
+                </th>
               ))}
             </tr>
           </thead>
           <tbody>
-            {rows.map((row, rIdx) => (
-              <tr key={rIdx}>
-                {headers.map((_, cIdx) => (
-                  <td key={cIdx} style={cellStyle(cIdx)}>{renderInline(row[cIdx] ?? '')}</td>
+            {block.rows.map((row, i) => (
+              <tr key={i}>
+                {Array.from({ length: columnCount }, (_v, j) => (
+                  <td key={j} style={block.aligns[j] ? { textAlign: block.aligns[j] } : undefined}>
+                    {renderInline(row[j] ?? '')}
+                  </td>
                 ))}
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+    );
+  }
+  if (block.kind === 'code') {
+    return (
+      <pre key={key} className="md-code">
+        <code data-lang={block.lang ?? undefined}>{block.body}</code>
+      </pre>
     );
   }
   if (block.kind === 'hr') {
@@ -268,16 +267,7 @@ function renderBlock(block: Block, key: number): ReactNode {
 // span (which itself still gets autolink scanning).
 function renderInline(text: string): ReactNode {
   const out: ReactNode[] = [];
-  // Order matters:
-  //  1. inline code first so its contents are not re-tokenized as bold/italic.
-  //  2. explicit `[text](url)` markdown links before bare URL autolink so the
-  //     autolink does not greedily swallow the closing paren.
-  //  3. bare http(s) URL autolink BEFORE italic markers — chat output often
-  //     contains OAuth-style links with `_type=` / `_id=` query params, and
-  //     leaving italic to win turns the URL into an italic-fragmented mess.
-  //  4. bold (**a** / __a__) before italic (*a* / _a_).
-  const re =
-    /(`[^`]+`)|\[([^\]]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s)<>]+)|(\*\*[^*]+\*\*)|(__[^_]+__)|(\*[^*\n]+\*)|(_[^_\n]+_)/g;
+  const re = /(`[^`]+`)|\[([^\]]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s)<>]+)|(\*\*[^*]+\*\*)|(__[^_]+__)|(\*[^*\n]+\*)|(_[^_\n]+_)/g;
   let lastIndex = 0;
   let m: RegExpExecArray | null;
   let key = 0;
@@ -304,8 +294,6 @@ function renderInline(text: string): ReactNode {
         </a>,
       );
     } else if (m[4]) {
-      // Bare URL — autolink with the URL as both href and visible text,
-      // matching the Markdown `<https://…>` autolink convention.
       out.push(
         <a
           key={key++}
@@ -334,10 +322,6 @@ function renderInline(text: string): ReactNode {
   return <Fragment>{out}</Fragment>;
 }
 
-// Walk a plain text run, autolinking bare URLs and preserving the rest as
-// text nodes. Newlines inside a paragraph become explicit <br />s — the
-// upstream parser has already left them in place because chat output
-// often relies on hard line breaks rather than blank-line separation.
 function pushText(out: ReactNode[], text: string, baseKey: number): void {
   if (!text) return;
   const urlRe = /(https?:\/\/[^\s)]+)/g;
