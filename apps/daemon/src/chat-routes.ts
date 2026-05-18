@@ -2,6 +2,12 @@ import type { Express } from 'express';
 import type { RouteDeps } from './server-context.js';
 import { newInsertId } from './analytics.js';
 import {
+  buildLegacyMaxTokensParam,
+  buildMaxCompletionTokensParam,
+  buildOpenAIChatTokenParam,
+  isUnsupportedMaxTokensError,
+} from './openai-chat-token-params.js';
+import {
   agentIdToTracking,
   projectKindToTracking,
 } from '@open-design/contracts/analytics';
@@ -826,8 +832,10 @@ export function registerChatRoutes(app: Express, ctx: RegisterChatRoutesDeps) {
     const payload: any = {
       model,
       messages: payloadMessages,
-      max_tokens:
+      ...buildOpenAIChatTokenParam(
+        model,
         typeof maxTokens === 'number' && maxTokens > 0 ? maxTokens : 8192,
+      ),
       stream: true,
     };
 
@@ -939,26 +947,64 @@ export function registerChatRoutes(app: Express, ctx: RegisterChatRoutesDeps) {
     const payload = {
       ...(usesVersionedOpenAIPath ? { model } : {}),
       messages: payloadMessages,
-      max_tokens:
-        typeof maxTokens === 'number' && maxTokens > 0 ? maxTokens : 8192,
+      ...(usesVersionedOpenAIPath
+        ? buildOpenAIChatTokenParam(
+            model,
+            typeof maxTokens === 'number' && maxTokens > 0 ? maxTokens : 8192,
+          )
+        : buildLegacyMaxTokensParam(
+            typeof maxTokens === 'number' && maxTokens > 0 ? maxTokens : 8192,
+          )),
       stream: true,
     };
+    const retryPayload = usesVersionedOpenAIPath
+      ? null
+      : {
+          ...(usesVersionedOpenAIPath ? { model } : {}),
+          messages: payloadMessages,
+          ...buildMaxCompletionTokensParam(
+            typeof maxTokens === 'number' && maxTokens > 0 ? maxTokens : 8192,
+          ),
+          stream: true,
+        };
 
     const sse = createSseResponse(res);
     sse.send('start', { model });
     try {
-      const response = await fetch(url, {
+      const requestInit = {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'api-key': apiKey,
         },
+        redirect: 'error' as const,
+      };
+      let response = await fetch(url, {
+        ...requestInit,
         body: JSON.stringify(payload),
-        redirect: 'error',
       });
 
       if (!response.ok) {
-        const errorText = await response.text();
+        let errorText = await response.text();
+        if (
+          retryPayload &&
+          response.status === 400 &&
+          isUnsupportedMaxTokensError(errorText)
+        ) {
+          console.warn(
+            `[proxy:azure] retrying deployment request with max_completion_tokens deployment=${model}`,
+          );
+          response = await fetch(url, {
+            ...requestInit,
+            body: JSON.stringify(retryPayload),
+          });
+          if (response.ok) {
+            errorText = '';
+          } else {
+            errorText = await response.text();
+          }
+        }
+        if (!response.ok) {
         console.error(
           `[proxy:azure] upstream error: ${response.status} ${redactAuthTokens(errorText)}`,
         );
@@ -968,6 +1014,7 @@ export function registerChatRoutes(app: Express, ctx: RegisterChatRoutesDeps) {
           retryable: response.status === 429 || response.status >= 500,
         });
         return sse.end();
+        }
       }
 
       let ended = false;
