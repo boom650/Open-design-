@@ -721,6 +721,45 @@ function parseManifest(raw) {
   return parsePersistedManifest(raw, '');
 }
 
+// Safety net: when the Continue path writes a renderable artifact without
+// flowing `artifactManifest`, the UI sees the file but no registered result.
+// Scoped to mtime within the run window so pre-existing files aren't claimed.
+export async function reconcileMissingArtifactManifests(projectDirPath, mtimeWindowStart) {
+  let entries;
+  try {
+    entries = await readdir(projectDirPath, { withFileTypes: true });
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return [];
+    throw err;
+  }
+  const reconciled = [];
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const name = entry.name;
+    if (name.endsWith('.artifact.json')) continue;
+    const inferred = inferLegacyManifest(name);
+    if (!inferred) continue;
+    const filePath = path.join(projectDirPath, name);
+    let info;
+    try {
+      info = await stat(filePath);
+    } catch {
+      continue;
+    }
+    if (info.mtimeMs < mtimeWindowStart) continue;
+    const manifestPath = path.join(projectDirPath, artifactManifestNameFor(name));
+    try {
+      await stat(manifestPath);
+      continue;
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw err;
+    }
+    await writeFile(manifestPath, JSON.stringify(inferred, null, 2));
+    reconciled.push(name);
+  }
+  return reconciled;
+}
+
 export async function deleteProjectFile(projectsRoot, projectId, name, metadata?) {
   const dir = resolveProjectDir(projectsRoot, projectId, metadata);
   const file = await resolveSafeReal(dir, name);

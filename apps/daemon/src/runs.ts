@@ -22,6 +22,7 @@ export function createChatRunService({
   maxEvents = 2_000,
   ttlMs = 30 * 60 * 1000,
   shutdownGraceMs = 3_000,
+  onFinish = null,
 }) {
   const runs = new Map();
 
@@ -116,6 +117,18 @@ export function createChatRunService({
     for (const waiter of run.waiters) waiter(statusBody(run));
     run.waiters.clear();
     scheduleCleanup(run);
+    if (typeof onFinish === 'function') {
+      try {
+        const result = onFinish(run, status);
+        if (result && typeof result.catch === 'function') {
+          result.catch((err) => {
+            console.warn('[runs.finish] onFinish callback failed:', err?.message ?? err);
+          });
+        }
+      } catch (err) {
+        console.warn('[runs.finish] onFinish callback threw:', err?.message ?? err);
+      }
+    }
   };
 
   const fail = (run, code, message, init = {}) => {
